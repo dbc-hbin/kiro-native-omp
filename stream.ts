@@ -1,4 +1,4 @@
-import { BUILDER_ID_SERVICE_PROFILE_ARN } from "./constants";
+import { AWS_REGION, BUILDER_ID_SERVICE_PROFILE_ARN, IDE_PLATFORM, IDE_VERSION, KIRO_ID } from "./constants";
 import { decodeEventStream } from "./eventstream";
 import { buildKiroRequest } from "./messages";
 import type { JsonRecord, ModelLike, OmpAssistantEvent, OmpAssistantMessage, OmpContext, OmpContent, OmpUsage, StreamOptionsLike } from "./types";
@@ -13,14 +13,14 @@ const textDecoder = new TextDecoder();
 // Kiro's per-user request-rate throttle (HTTP 429, USER_REQUEST_RATE_EXCEEDED)
 // clears within seconds. Like OpenCodex, retry it inside the provider instead of
 // failing the turn; exhausted quotas are not retryable.
-const MAX_SEND_ATTEMPTS = 3;
+const MAX_SEND_ATTEMPTS = 5;
 const THROTTLE_BASE_DELAY_MS = 2_000;
+// Parallel OMP tasks share one Kiro account; cap its in-flight requests so a
+// burst queues locally instead of tripping the per-user rate throttle.
+const MAX_CONCURRENT_PER_ACCOUNT = 4;
 const DEFAULT_MAX_RETRY_DELAY_MS = 60_000;
 const QUOTA_EXHAUSTED = /MONTHLY_REQUEST_COUNT|quota/i;
-const IDE_VERSION = "1.1.70";
-const IDE_PLATFORM = "ua/2.1 os/win32#10.0.26200 lang/js md/nodejs#24.18.0";
 
-type OmpErrorFields = OmpAssistantMessage & { errorId?: number; errorClassificationMessage?: string };
 type DoneReason = "stop" | "length" | "toolUse";
 
 function retryAfterMs(value: string | null): number | undefined {
@@ -48,6 +48,35 @@ function waitForRetry(delayMs: number, options?: StreamOptionsLike): Promise<voi
   return promise;
 }
 
+const accountGates = new Map<string, { active: number; waiting: Array<() => void> }>();
+
+async function acquireAccountSlot(account: string, signal?: AbortSignal): Promise<() => void> {
+  let gate = accountGates.get(account);
+  if (!gate) accountGates.set(account, gate = { active: 0, waiting: [] });
+  if (gate.active >= MAX_CONCURRENT_PER_ACCOUNT) {
+    if (signal?.aborted) throw new Error("Request was aborted");
+    const { promise, resolve, reject } = Promise.withResolvers<void>();
+    const onAbort = () => {
+      // A release may already have handed this waiter the slot; then it is no longer queued.
+      const index = gate.waiting.indexOf(resolve);
+      if (index < 0) return;
+      gate.waiting.splice(index, 1);
+      reject(new Error("Request was aborted"));
+    };
+    signal?.addEventListener("abort", onAbort, { once: true });
+    gate.waiting.push(resolve);
+    try { await promise; } finally { signal?.removeEventListener("abort", onAbort); }
+  } else {
+    gate.active++;
+  }
+  // A released slot passes straight to the next waiter, so `active` only drops when nobody waits.
+  return () => {
+    const next = gate.waiting.shift();
+    if (next) return next();
+    if (--gate.active === 0) accountGates.delete(account);
+  };
+}
+
 function emptyUsage(): OmpUsage {
   return { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, totalTokens: 0,
     cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, total: 0 } };
@@ -58,8 +87,6 @@ class AssistantEventStream implements AsyncIterable<OmpAssistantEvent> {
   private waiting: Array<(value: IteratorResult<OmpAssistantEvent>) => void> = [];
   private done = false;
   private readonly finished = Promise.withResolvers<OmpAssistantMessage>();
-
-  get hasPendingLocalWork(): boolean { return false; }
 
   push(event: OmpAssistantEvent): void {
     if (this.done) return;
@@ -124,32 +151,30 @@ function errorInfo(value: unknown): { reason?: string; message?: string; sizeTex
   return { reason, message, sizeText: sizes.size ? [...sizes].join(", ") : undefined };
 }
 
-function formatErrorBody(raw: string): { reason?: string; message: string; sizeText?: string } {
+function formatErrorBody(raw: string): { reason?: string; message: string } {
+  const rawReason = stringValue(raw.match(/\b[A-Z][A-Z0-9_]{2,}\b/)?.[0]);
   let parsed: unknown;
   try { parsed = JSON.parse(raw); } catch {
-    const reason = stringValue(raw.match(/\b[A-Z][A-Z0-9_]{2,}\b/)?.[0]);
-    return { reason, message: raw.trim() || "Unknown error" };
+    return { reason: rawReason, message: raw.trim() || "Unknown error" };
   }
   const info = errorInfo(parsed);
-  const rawReason = info.reason ?? stringValue(raw.match(/\b[A-Z][A-Z0-9_]{2,}\b/)?.[0]);
+  const reason = info.reason ?? rawReason;
   const detail = info.message ?? (raw.trim() || "Unknown error");
-  const message = `${rawReason && !detail.includes(rawReason) ? `${rawReason}: ` : ""}${detail}${info.sizeText ? ` (${info.sizeText})` : ""}`;
-  return { reason: rawReason, message, sizeText: info.sizeText };
+  const message = `${reason && !detail.includes(reason) ? `${reason}: ` : ""}${detail}${info.sizeText ? ` (${info.sizeText})` : ""}`;
+  return { reason, message };
 }
 
 function setErrorDiagnostics(message: OmpAssistantMessage, reason: string | undefined): void {
   if (reasonToken(reason) === "MONTHLY_REQUEST_COUNT") {
     // Kiro pairs this account quota code with transient "Too many requests"
     // wording. Preserve the server error, but route through OMP's quota lane.
-    const diagnostic = message as OmpErrorFields;
-    diagnostic.errorClassificationMessage = "Kiro monthly quota exhausted";
-    diagnostic.errorId = Flag.UsageLimit;
+    message.errorClassificationMessage = "Kiro monthly quota exhausted";
+    message.errorId = Flag.UsageLimit;
     return;
   }
   if (reasonToken(reason) !== "CONTENT_LENGTH_EXCEEDS_THRESHOLD") return;
-  const diagnostic = message as OmpErrorFields;
-  diagnostic.errorClassificationMessage = "context limit reached";
-  diagnostic.errorId = Flag.ContextOverflow;
+  message.errorClassificationMessage = "context limit reached";
+  message.errorId = Flag.ContextOverflow;
 }
 
 function machineHeaders(machineId: string | undefined): Record<string, string> {
@@ -183,14 +208,16 @@ function jsonState(value: string): "balanced" | "incomplete" | "malformed" {
   return inString || stack.length ? "incomplete" : "balanced";
 }
 
+// Kiro's content-filter stops, which end a turn and are retryable when nothing was answered.
+const FILTER_STOPS: Record<string, true> = { CONTENT_FILTER: true, CONTENT_FILTERED: true, GUARDRAIL_INTERVENED: true };
+
 function normalizeStopReason(value: string | undefined): DoneReason | undefined {
-  switch (reasonToken(value)) {
+  const token = reasonToken(value);
+  if (token && FILTER_STOPS[token]) return "stop";
+  switch (token) {
     case "END_TURN":
     case "STOP_SEQUENCE":
     case "COMPLETE":
-    case "CONTENT_FILTER":
-    case "CONTENT_FILTERED":
-    case "GUARDRAIL_INTERVENED":
       return "stop";
     case "MAX_TOKENS":
     case "MAX_TOKEN":
@@ -211,7 +238,15 @@ function payloadObject(bytes: Uint8Array): JsonRecord {
   return object;
 }
 
-function credential(value: string | undefined): { token: string; region: string; profileArn?: string; authType?: "kiro_desktop" | "aws_sso_oidc"; machineId?: string } {
+export interface KiroBearerCredential {
+  token: string;
+  region: string;
+  profileArn?: string;
+  authType?: "kiro_desktop" | "aws_sso_oidc";
+  machineId?: string;
+}
+
+export function credential(value: string | undefined): KiroBearerCredential {
   if (!value?.trim()) throw new Error("No Kiro OAuth bearer token. Sign in to Kiro with AWS Builder ID or provide --api-key.");
   if (!value.trimStart().startsWith("{")) {
     if (value.trim().startsWith("ksk_")) throw new Error("Kiro ksk_ API keys require the separate API-key endpoint; sign in with AWS Builder ID for bearer transport.");
@@ -223,10 +258,10 @@ function credential(value: string | undefined): { token: string; region: string;
   if (data?.version !== 1 || typeof data.token !== "string" || !data.token.trim()) throw new Error("Invalid Kiro OAuth credential envelope");
   if (data.token.trim().startsWith("ksk_")) throw new Error("Kiro ksk_ API keys cannot be used as an AWS SSO bearer token");
   const region = data.apiRegion ?? "us-east-1";
-  if (typeof region !== "string" || !/^[a-z]{2}(?:-gov)?-[a-z]+-\d$/.test(region)) throw new Error("Invalid Kiro AWS region");
+  if (typeof region !== "string" || !AWS_REGION.test(region)) throw new Error("Invalid Kiro AWS region");
   if (data.profileArn !== undefined && (typeof data.profileArn !== "string" || !/^arn:[^\s]+$/.test(data.profileArn))) throw new Error("Invalid Kiro profile ARN");
   if (data.authType !== undefined && data.authType !== "kiro_desktop" && data.authType !== "aws_sso_oidc") throw new Error("Invalid Kiro authentication type");
-  if (data.machineId !== undefined && (typeof data.machineId !== "string" || !/^[A-Za-z0-9._:-]{1,256}$/.test(data.machineId))) throw new Error("Invalid Kiro machine ID");
+  if (data.machineId !== undefined && (typeof data.machineId !== "string" || !KIRO_ID.test(data.machineId))) throw new Error("Invalid Kiro machine ID");
   return { token: data.token, region, ...(typeof data.profileArn === "string" ? { profileArn: data.profileArn } : {}),
     ...(data.authType ? { authType: data.authType } : {}), ...(typeof data.machineId === "string" ? { machineId: data.machineId } : {}) };
 }
@@ -300,6 +335,7 @@ export function streamKiro(model: ModelLike, context: OmpContext, options?: Stre
 
   void (async () => {
     stream.push({ type: "start", partial: message });
+    let release: (() => void) | undefined;
     try {
       const auth = credential(options?.apiKey);
       const ownProfileArn = auth.profileArn === BUILDER_ID_SERVICE_PROFILE_ARN ? undefined : auth.profileArn;
@@ -312,6 +348,7 @@ export function streamKiro(model: ModelLike, context: OmpContext, options?: Stre
       const body = JSON.stringify(built.payload);
       const maxRetryDelayMs = options?.maxRetryDelayMs ?? DEFAULT_MAX_RETRY_DELAY_MS;
       const invocationId = crypto.randomUUID();
+      release = await acquireAccountSlot(auth.token, options?.signal);
       let response: Response;
       for (let attempt = 1; ; attempt++) {
         response = await (options?.fetch ?? fetch)(`https://runtime.${auth.region}.kiro.dev/`, {
@@ -341,7 +378,9 @@ export function streamKiro(model: ModelLike, context: OmpContext, options?: Stre
         });
         if (response.status !== 429 || attempt === MAX_SEND_ATTEMPTS) break;
         const errorText = await response.text();
-        const delayMs = retryAfterMs(response.headers.get("retry-after")) ?? THROTTLE_BASE_DELAY_MS * 2 ** (attempt - 1);
+        // Jitter spreads concurrent throttled requests so they don't resend in lockstep.
+        const delayMs = retryAfterMs(response.headers.get("retry-after"))
+          ?? Math.round(THROTTLE_BASE_DELAY_MS * 2 ** (attempt - 1) * (0.5 + Math.random() / 2));
         if (QUOTA_EXHAUSTED.test(errorText) || (maxRetryDelayMs > 0 && delayMs > maxRetryDelayMs)) {
           response = new Response(errorText, { status: response.status, headers: response.headers });
           break;
@@ -510,7 +549,7 @@ export function streamKiro(model: ModelLike, context: OmpContext, options?: Stre
           }
           if (ev.stop !== undefined && ev.stop !== false && openTool) closeTool();
         } else if (eventType === "messageMetadataEvent" || eventType === "initial-response") {
-          if (typeof ev.conversationId === "string" && /^[A-Za-z0-9._:-]{1,256}$/.test(ev.conversationId)) {
+          if (typeof ev.conversationId === "string" && KIRO_ID.test(ev.conversationId)) {
             message.responseId = ev.conversationId;
           }
         } else if (eventType === "metadataEvent") {
@@ -525,9 +564,7 @@ export function streamKiro(model: ModelLike, context: OmpContext, options?: Stre
         }
       }
       if (options?.signal?.aborted) throw new Error("Request was aborted");
-      if (openTool) {
-        if (!closeTool(true)) truncated = true;
-      }
+      if (!closeTool(true)) truncated = true;
       closeText();
       closeThinking();
       let hasThinking = false;
@@ -539,16 +576,16 @@ export function streamKiro(model: ModelLike, context: OmpContext, options?: Stre
         else if (part.type === "text" && part.text.trim()) hasAnswer = true;
       }
       const terminalReason = reasonToken(stopReason);
-      if (!hasAnswer && ["CONTENT_FILTER", "CONTENT_FILTERED", "GUARDRAIL_INTERVENED"].includes(terminalReason ?? "")) {
+      if (!hasAnswer && terminalReason && FILTER_STOPS[terminalReason]) {
         // Kiro's filter stops benign turns nondeterministically; resending the same context recovers.
-        (message as OmpErrorFields).errorId = Flag.EmptyResponse;
+        message.errorId = Flag.EmptyResponse;
         // OMP's text classifier marks "content_filter" as non-retryable ContentBlocked.
-        (message as OmpErrorFields).errorClassificationMessage = "Kiro completed without an answer or tool call";
+        message.errorClassificationMessage = "Kiro completed without an answer or tool call";
         throw new Error(`Kiro stopped before an answer or tool call: ${terminalReason}`);
       }
       if (hasThinking && !hasAnswer) {
         // The text alone is not recognized by OMP's retry classifier.
-        (message as OmpErrorFields).errorId = Flag.EmptyResponse;
+        message.errorId = Flag.EmptyResponse;
         throw new Error("Kiro completed without an answer or tool call");
       }
       message.responseId ??= built.payload.conversationState.conversationId;
@@ -562,6 +599,8 @@ export function streamKiro(model: ModelLike, context: OmpContext, options?: Stre
       message.errorMessage = error instanceof Error ? error.message : String(error);
       message.duration = performance.now() - startedAt;
       stream.push({ type: "error", reason: message.stopReason, error: message });
+    } finally {
+      release?.();
     }
   })();
   return stream;

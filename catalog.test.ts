@@ -159,10 +159,13 @@ describe("Kiro account model catalog discovery", () => {
       ),
     );
 
-    await expect(fetchKiroModels(undefined)).rejects.toThrow();
-    await expect(fetchKiroModels("   ")).rejects.toThrow();
-    await expect(fetchKiroModels("ksk_local_key")).rejects.toThrow();
-    await expect(fetchKiroModels('{"access":"token"}')).rejects.toThrow();
+    await expect(fetchKiroModels(undefined)).rejects.toThrow(/requires an AWS Builder ID/);
+    await expect(fetchKiroModels("   ")).rejects.toThrow(/requires an AWS Builder ID/);
+    await expect(fetchKiroModels("ksk_local_key")).rejects.toThrow(/ksk_ API keys/);
+    await expect(fetchKiroModels('{"access":"token"}')).rejects.toThrow(/Invalid Kiro OAuth credential envelope/);
+    // The shared envelope parser rejects values the request path would refuse in headers.
+    await expect(fetchKiroModels(JSON.stringify({ version: 1, token: "t", machineId: "bad id\r\nx" }))).rejects.toThrow(/machine ID/);
+    await expect(fetchKiroModels(JSON.stringify({ version: 1, token: "t", profileArn: "not an arn" }))).rejects.toThrow(/profile ARN/);
     expect(invoked).toBe(false);
   });
 
@@ -175,17 +178,21 @@ describe("Kiro account model catalog discovery", () => {
         { preconnect: globalThis.fetch.preconnect },
       ),
     );
-    await expect(fetchKiroModels(VALID_TOKEN)).rejects.toThrow();
+    await expect(fetchKiroModels(VALID_TOKEN)).rejects.toThrow(/HTTP 401/);
 
-    fetchSpy.mockRestore();
-    fetchSpy = spyOn(globalThis, "fetch").mockImplementation(
-      Object.assign(
-        async (_input: RequestInfo | URL, _init?: RequestInit) => {
-          return new Response(JSON.stringify({ unexpected: true }), { status: 200 });
-        },
-        { preconnect: globalThis.fetch.preconnect },
-      ),
-    );
-    await expect(fetchKiroModels(VALID_TOKEN)).rejects.toThrow();
+    for (const [body, reason] of [
+      [{ unexpected: true }, /invalid catalog/],
+      [{ models: [] }, /invalid catalog/],
+      [{ models: [{ modelId: "" }, null] }, /no usable models/],
+    ] as const) {
+      fetchSpy.mockRestore();
+      fetchSpy = spyOn(globalThis, "fetch").mockImplementation(
+        Object.assign(
+          async (_input: RequestInfo | URL, _init?: RequestInit) => new Response(JSON.stringify(body), { status: 200 }),
+          { preconnect: globalThis.fetch.preconnect },
+        ),
+      );
+      await expect(fetchKiroModels(VALID_TOKEN)).rejects.toThrow(reason);
+    }
   });
 });

@@ -1,6 +1,6 @@
-import { BUILDER_ID_SERVICE_PROFILE_ARN, KIRO_EFFORTS } from "./constants";
+import { API_ID, BUILDER_ID_SERVICE_PROFILE_ARN, IDE_PLATFORM, IDE_VERSION, KIRO_EFFORTS } from "./constants";
+import { credential, type KiroBearerCredential } from "./stream";
 
-const API_ID = "kiro-codewhisperer-stream";
 const TARGET = "KiroControlPlaneBearerService.ListAvailableModels";
 const MODEL_ID_CONTROL = /[\u0000-\u001f\u007f-\u009f\u2028\u2029]/;
 
@@ -50,43 +50,26 @@ export interface KiroModelDefinition {
   maxTokens: number;
 }
 
-function discoveryCredentials(apiKey: string | undefined): {
-  token: string;
-  region: string;
-  profileArn?: string;
-  machineId?: string;
-} {
-  const value = apiKey?.trim();
-  if (!value || value.startsWith("ksk_")) {
-    throw new Error("Kiro model discovery requires an AWS Builder ID OAuth token");
-  }
-  if (!value.startsWith("{")) {
-    return { token: value, region: "us-east-1", profileArn: BUILDER_ID_SERVICE_PROFILE_ARN };
-  }
-  let parsed: unknown;
-  try {
-    parsed = JSON.parse(value);
-  } catch {
-    throw new Error("Invalid Kiro OAuth credential envelope");
-  }
-  if (parsed === null || typeof parsed !== "object" || Array.isArray(parsed)) {
-    throw new Error("Invalid Kiro OAuth credential envelope");
-  }
-  const data = parsed as Record<string, unknown>;
-  if (data.version !== 1 || typeof data.token !== "string" || !data.token.trim() || data.token.trim().startsWith("ksk_")) {
-    throw new Error("Invalid Kiro OAuth credential envelope");
-  }
-  const region = data.apiRegion ?? "us-east-1";
-  if (typeof region !== "string" || !/^[a-z]{2}(?:-gov)?-[a-z]+-\d$/.test(region)) {
-    throw new Error("Invalid Kiro AWS region");
-  }
-  const profileArn = typeof data.profileArn === "string" && data.profileArn ? data.profileArn : undefined;
+export function kiroModelDefinition(id: string, name: string, contextWindow: number, maxTokens: number): KiroModelDefinition {
   return {
-    token: data.token,
-    region,
-    ...(profileArn ? { profileArn } : {}),
-    ...(typeof data.machineId === "string" && data.machineId ? { machineId: data.machineId } : {}),
+    id,
+    name,
+    api: API_ID,
+    reasoning: true,
+    thinking: { mode: "effort", efforts: KIRO_EFFORTS },
+    input: ["text", "image"],
+    cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0 },
+    contextWindow,
+    maxTokens,
   };
+}
+
+// Discovery shares the request path's envelope validation; a bare bearer is a
+// Builder ID token, which the management API scopes by the Builder ID profile.
+function discoveryCredentials(apiKey: string | undefined): KiroBearerCredential {
+  if (!apiKey?.trim()) throw new Error("Kiro model discovery requires an AWS Builder ID OAuth token");
+  const parsed = credential(apiKey.trim());
+  return apiKey.trim().startsWith("{") ? parsed : { ...parsed, profileArn: BUILDER_ID_SERVICE_PROFILE_ARN };
 }
 
 export async function fetchKiroModels(apiKey: string | undefined): Promise<readonly KiroModelDefinition[]> {
@@ -96,7 +79,7 @@ export async function fetchKiroModels(apiKey: string | undefined): Promise<reado
   url.searchParams.set("origin", "AI_EDITOR");
   if (credentials.profileArn) url.searchParams.set("profileArn", credentials.profileArn);
   const ideBuild = credentials.machineId
-    ? `KiroIDE-1.1.70-${credentials.machineId}-KAS/0.66.7`
+    ? `KiroIDE-${IDE_VERSION}-${credentials.machineId}-KAS/0.66.7`
     : undefined;
   const response = await fetch(url, {
     method: "POST",
@@ -109,7 +92,7 @@ export async function fetchKiroModels(apiKey: string | undefined): Promise<reado
       "x-amz-target": TARGET,
       "x-amzn-codewhisperer-optout": "true",
       ...(ideBuild ? {
-        "user-agent": `aws-sdk-js/1.0.0 ua/2.1 os/win32#10.0.26200 lang/js md/nodejs#24.18.0 api/kirocontrolplanebearer#1.0.0 m/N,E ${ideBuild}`,
+        "user-agent": `aws-sdk-js/1.0.0 ${IDE_PLATFORM} api/kirocontrolplanebearer#1.0.0 m/N,E ${ideBuild}`,
         "x-amz-user-agent": `aws-sdk-js/1.0.0 ${ideBuild}`,
       } : {}),
     },
@@ -142,22 +125,10 @@ export async function fetchKiroModels(apiKey: string | undefined): Promise<reado
     const known = knownModels.get(id);
     const contextWindow = typeof inputLimit === "number" && Number.isSafeInteger(inputLimit) && inputLimit > 0
       ? inputLimit : known?.contextWindow ?? 32_000;
-    models.push({
-      id,
-      name: known?.name ?? id,
-      api: API_ID,
-      reasoning: true,
-      thinking: {
-        mode: "effort",
-        efforts: KIRO_EFFORTS,
-      },
-      input: ["text", "image"],
-      cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0 },
-      contextWindow,
-      maxTokens: typeof outputLimit === "number" && Number.isSafeInteger(outputLimit) && outputLimit > 0
+    models.push(kiroModelDefinition(id, known?.name ?? id, contextWindow,
+      typeof outputLimit === "number" && Number.isSafeInteger(outputLimit) && outputLimit > 0
         ? Math.min(contextWindow, outputLimit)
-        : Math.min(contextWindow, 32_000),
-    });
+        : Math.min(contextWindow, 32_000)));
   }
   if (models.length === 0) throw new Error("Kiro model discovery returned no usable models");
   return models;

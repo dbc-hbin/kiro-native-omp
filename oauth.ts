@@ -1,4 +1,5 @@
-import { loginWithKiroBrowser } from "./social-login";
+import { AWS_REGION, IDE_VERSION } from "./constants";
+import { loginWithKiroBrowser, type SocialLoginCallbacks as LoginCallbacks } from "./social-login";
 const BUILDER_ID_START_URL = "https://view.awsapps.com/start";
 const DEFAULT_REGION = "us-east-1";
 const CLIENT_NAME = "omp-kiro-native";
@@ -33,7 +34,6 @@ export type KiroCredential = {
 interface RegisterClientResponse {
   clientId: string;
   clientSecret: string;
-  clientSecretExpiresAt?: number;
 }
 
 interface DeviceAuthorizationResponse {
@@ -53,26 +53,13 @@ interface TokenSuccess {
 
 type FetchLike = typeof globalThis.fetch;
 
-interface LoginCallbacks {
-  fetch?: FetchLike;
-  signal?: AbortSignal;
-  onProgress?: (message: string) => void;
-  onAuth?: (details: { url: string; launchUrl?: string; instructions?: string }) => void;
-  onPrompt?: (prompt: { message: string; placeholder?: string; allowEmpty?: boolean; secret?: boolean }) => Promise<string>;
-  onManualCodeInput?: (signal?: AbortSignal) => Promise<string>;
-  onBuilderId?: (
-    details: { startUrl: string; region: string },
-    signal?: AbortSignal,
-  ) => Promise<KiroCredential>;
-}
-
 function oidcUrl(region: string, path: string): string {
-  if (!/^[a-z]{2}(?:-gov)?-[a-z]+-\d$/.test(region)) throw new Error("Invalid AWS region " + region);
+  if (!AWS_REGION.test(region)) throw new Error("Invalid AWS region " + region);
   return "https://oidc." + region + ".amazonaws.com" + path;
 }
 
 function desktopRefreshUrl(region: string): string {
-  if (!/^[a-z]{2}(?:-gov)?-[a-z]+-\d$/.test(region)) throw new Error("Invalid AWS region " + region);
+  if (!AWS_REGION.test(region)) throw new Error("Invalid AWS region " + region);
   return `https://prod.${region}.auth.desktop.kiro.dev/refreshToken`;
 }
 
@@ -92,11 +79,7 @@ function emailFromAccessToken(accessToken: string): string | undefined {
   return undefined;
 }
 
-async function jsonRequest(fetchImpl: FetchLike, url: string, body: unknown, signal?: AbortSignal): Promise<{ response: Response; data: Record<string, unknown> }> {
-  return jsonRequestWithHeaders(fetchImpl, url, body, signal);
-}
-
-async function jsonRequestWithHeaders(
+async function jsonRequest(
   fetchImpl: FetchLike,
   url: string,
   body: unknown,
@@ -128,7 +111,7 @@ async function jsonRequestWithHeaders(
 }
 
 function oidcError(stage: string, response: Response, data: Record<string, unknown>): Error {
-  const code = typeof data?.error === "string" && [
+  const code = typeof data.error === "string" && [
     "access_denied",
     "authorization_pending",
     "authorization_pending_exception",
@@ -149,17 +132,11 @@ function refreshedExpiry(expiresIn: number): number {
   return Math.max(now + 1_000, now + Math.max(1, expiresIn * 1_000 - 60_000));
 }
 
-function canReuseCredential(credentials: KiroCredential): boolean {
-  return credentials.expires > Date.now();
-}
-
 const transientRefreshBackoff = new WeakMap<object, number>();
 
 function reuseAfterTransient(credentials: KiroCredential): boolean {
-  if (!canReuseCredential(credentials)) return false;
-  const now = Date.now();
-  if ((transientRefreshBackoff.get(credentials) ?? 0) > now) return true;
-  transientRefreshBackoff.set(credentials, now + 30_000);
+  if (credentials.expires <= Date.now()) return false;
+  transientRefreshBackoff.set(credentials, Date.now() + 30_000);
   return true;
 }
 
@@ -188,7 +165,7 @@ async function registerClient(
     issuerUrl,
   }, signal);
   if (!response.ok) throw oidcError("client registration", response, data);
-  if (typeof data?.clientId !== "string" || typeof data?.clientSecret !== "string") {
+  if (typeof data.clientId !== "string" || typeof data.clientSecret !== "string") {
     throw new Error("Kiro client registration returned incomplete credentials");
   }
   return { clientId: data.clientId, clientSecret: data.clientSecret };
@@ -207,7 +184,7 @@ async function startDeviceAuthorization(
     startUrl,
   }, signal);
   if (!response.ok) throw oidcError("device authorization", response, data);
-  if (typeof data?.deviceCode !== "string" || typeof data?.userCode !== "string" || typeof data?.verificationUri !== "string") {
+  if (typeof data.deviceCode !== "string" || typeof data.userCode !== "string" || typeof data.verificationUri !== "string") {
     throw new Error("Kiro device authorization returned an incomplete response");
   }
   if (typeof data.expiresIn !== "number") throw new Error("Kiro device authorization returned no expiry");
@@ -226,8 +203,8 @@ function sleep(ms: number, signal?: AbortSignal): Promise<void> {
   if (signal?.aborted) return Promise.reject(new Error("Kiro login cancelled"));
   const { promise, resolve, reject } = Promise.withResolvers<void>();
   const onAbort = () => {
-      clearTimeout(timer);
-      reject(new Error("Kiro login cancelled"));
+    clearTimeout(timer);
+    reject(new Error("Kiro login cancelled"));
   };
   const timer = setTimeout(() => {
     signal?.removeEventListener("abort", onAbort);
@@ -262,8 +239,8 @@ async function pollForToken(
         expiresIn: Number(data.expiresIn),
       };
     }
-    if (response.status === 400 && (data?.error === "authorization_pending" || data?.error === "authorization_pending_exception")) continue;
-    if (response.status === 400 && (data?.error === "slow_down" || data?.error === "slow_down_exception")) {
+    if (response.status === 400 && (data.error === "authorization_pending" || data.error === "authorization_pending_exception")) continue;
+    if (response.status === 400 && (data.error === "slow_down" || data.error === "slow_down_exception")) {
       intervalMs += 5_000;
       continue;
     }
@@ -293,7 +270,7 @@ async function loginWithBuilderId(
   return {
     access: token.accessToken,
     refresh: token.refreshToken ?? "",
-    expires: Date.now() + Number(token.expiresIn) * 1000,
+    expires: Date.now() + token.expiresIn * 1000,
     ...(email ? { email } : {}),
     kiro: {
       ssoRegion: region,
@@ -315,55 +292,32 @@ export async function refreshKiroCredential(
   if (!credentials.refresh) {
     throw new Error("Kiro refresh metadata is missing; sign in to Kiro again");
   }
-  if (metadata?.authType === "kiro_desktop") {
-    let response: { response: Response; data: Record<string, unknown> };
-    try {
-      response = await jsonRequestWithHeaders(
-        fetchImpl,
-        desktopRefreshUrl(region),
-        { refreshToken: credentials.refresh },
-        signal,
-        { accept: "application/json", "user-agent": `KiroIDE-1.1.70-${metadata.machineId ?? "unknown"}` },
-      );
-    } catch (error) {
-      if (!signal?.aborted && isTransientRefreshError(error) && reuseAfterTransient(credentials)) return credentials;
-      throw error;
-    }
-    if (!response.response.ok && transientStatus(response.response.status) && reuseAfterTransient(credentials)) return credentials;
-    if (!response.response.ok || typeof response.data?.accessToken !== "string" || !Number.isFinite(Number(response.data?.expiresIn ?? 3600)) || Number(response.data?.expiresIn ?? 3600) <= 0) {
-      throw oidcError("token refresh", response.response, response.data);
-    }
-    transientRefreshBackoff.delete(credentials);
-    const email = credentials.email ?? emailFromAccessToken(response.data.accessToken);
-    return {
-      ...credentials,
-      access: response.data.accessToken,
-      refresh: typeof response.data.refreshToken === "string" && response.data.refreshToken ? response.data.refreshToken : credentials.refresh,
-      expires: refreshedExpiry(Number(response.data.expiresIn ?? 3600)),
-      ...(email ? { email } : {}),
-      kiro: { ...metadata },
-    };
-  }
-  if (!metadata?.clientId || !metadata?.clientSecret) {
+  const desktop = metadata?.authType === "kiro_desktop";
+  if (!desktop && (!metadata?.clientId || !metadata?.clientSecret)) {
     throw new Error("Kiro refresh metadata is missing; sign in to Kiro again");
   }
-  let response: Response;
-  let data: Record<string, unknown>;
+  // Within the backoff after a transient failure, keep the still-valid token instead of re-hitting the endpoint.
+  if (credentials.expires > Date.now() && (transientRefreshBackoff.get(credentials) ?? 0) > Date.now()) return credentials;
+  let result: { response: Response; data: Record<string, unknown> };
   try {
-    const result = await jsonRequest(fetchImpl, oidcUrl(region, "/token"), {
-      clientId: metadata.clientId,
-      clientSecret: metadata.clientSecret,
-      grantType: "refresh_token",
-      refreshToken: credentials.refresh,
-    }, signal);
-    response = result.response;
-    data = result.data;
+    result = desktop
+      ? await jsonRequest(fetchImpl, desktopRefreshUrl(region), { refreshToken: credentials.refresh }, signal,
+        { accept: "application/json", "user-agent": `KiroIDE-${IDE_VERSION}-${metadata.machineId ?? "unknown"}` })
+      : await jsonRequest(fetchImpl, oidcUrl(region, "/token"), {
+        clientId: metadata?.clientId,
+        clientSecret: metadata?.clientSecret,
+        grantType: "refresh_token",
+        refreshToken: credentials.refresh,
+      }, signal);
   } catch (error) {
     if (!signal?.aborted && isTransientRefreshError(error) && reuseAfterTransient(credentials)) return credentials;
     throw error;
   }
+  const { response, data } = result;
   if (!response.ok && transientStatus(response.status) && reuseAfterTransient(credentials)) return credentials;
-  if (!response.ok || typeof data?.accessToken !== "string" || !Number.isFinite(Number(data?.expiresIn)) || Number(data?.expiresIn) <= 0) {
+  // Kiro Desktop may omit expiresIn; its tokens last an hour.
+  const expiresIn = Number(desktop ? data.expiresIn ?? 3600 : data.expiresIn);
+  if (!response.ok || typeof data.accessToken !== "string" || !Number.isFinite(expiresIn) || expiresIn <= 0) {
     throw oidcError("token refresh", response, data);
   }
   transientRefreshBackoff.delete(credentials);
@@ -372,7 +326,7 @@ export async function refreshKiroCredential(
     ...credentials,
     access: data.accessToken,
     refresh: typeof data.refreshToken === "string" && data.refreshToken ? data.refreshToken : credentials.refresh,
-    expires: refreshedExpiry(Number(data.expiresIn)),
+    expires: refreshedExpiry(expiresIn),
     ...(email ? { email } : {}),
     kiro: { ...metadata },
   };

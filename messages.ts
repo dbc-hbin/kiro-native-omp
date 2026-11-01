@@ -1,5 +1,5 @@
 import { createHash, randomUUID } from "node:crypto";
-import { KIRO_EFFORTS, type KiroEffort } from "./constants";
+import { KIRO_EFFORTS, KIRO_ID, type KiroEffort } from "./constants";
 import { buildKiroToolCatalog, createToolNameRegistry } from "./schema";
 import type {
   BuiltKiroRequest,
@@ -149,7 +149,7 @@ function conversationId(context: OmpContext): string {
   for (let index = context.messages.length - 1; index >= 0; index--) {
     const message = context.messages[index];
     if (message.role !== "assistant" || message.provider !== "kiro-native") continue;
-    if (typeof message.responseId === "string" && /^[A-Za-z0-9._:-]{1,256}$/.test(message.responseId)) {
+    if (typeof message.responseId === "string" && KIRO_ID.test(message.responseId)) {
       return message.responseId;
     }
   }
@@ -250,11 +250,11 @@ export function buildKiroRequest(
     const images = msg.content
       .filter((part): part is Extract<typeof part, { type: "image" }> => part.type === "image")
       .map(toKiroImage);
+    const imageLabel = images.length ? `[image:${images.map(image => image.format).join(",")}]` : "";
     if (pending.get(toolUseId) === msg.toolCallId) {
       pending.delete(toolUseId);
       const lastTurn = turns.at(-1);
       const toolResultHasPeers = pending.size > 0 || (lastTurn?.kind === "user" && lastTurn.toolResults.length > 0);
-      const imageLabel = images.length ? `[image:${images.map(image => image.format).join(",")}]` : "";
       const resultText = text.trim()
         ? text
         : imageLabel || EMPTY_RESULT;
@@ -270,8 +270,8 @@ export function buildKiroRequest(
     // its text as plain user content once no result window is open.
     if (priorCalls.has(toolUseId) || pending.size > 0 || (!text.trim() && !images.length)) continue;
     const errorAttr = msg.isError ? ' is-error="true"' : "";
-    const orphanText = text.trim() || `[image:${images.map(image => image.format).join(",")}]`;
-    pushUser(turns, `<stale-tool-result tool="${msg.toolName}" id="${msg.toolCallId}"${errorAttr}>\n${orphanText}${images.length && text.trim() ? `\n[image:${images.map(image => image.format).join(",")}]` : ""}\n</stale-tool-result>`, [], images);
+    const orphanText = text.trim() || imageLabel;
+    pushUser(turns, `<stale-tool-result tool="${msg.toolName}" id="${msg.toolCallId}"${errorAttr}>\n${orphanText}${imageLabel && text.trim() ? `\n${imageLabel}` : ""}\n</stale-tool-result>`, [], images);
   }
   flushPending();
 
@@ -284,6 +284,7 @@ export function buildKiroRequest(
   const hasToolResults = current.toolResults.length > 0;
   const systemPrompt = typeof context.systemPrompt === "string" ? context.systemPrompt : context.systemPrompt?.join("\n\n");
   const systemPrefix = systemPrompt ? `${systemPrompt}\n\n` : "";
+  const origin = wireClient === "cli" ? "KIRO_CLI" : "AI_EDITOR";
   const toEntry = (turn: Turn): KiroHistoryEntry => turn.kind === "assistant"
     ? {
         assistantResponseMessage: {
@@ -295,7 +296,7 @@ export function buildKiroRequest(
     : {
         userInputMessage: {
           content: turn.content,
-          origin: wireClient === "cli" ? "KIRO_CLI" : "AI_EDITOR",
+          origin,
           ...(turn.images.length ? { images: turn.images } : {}),
           ...(turn.toolResults.length ? { userInputMessageContext: { toolResults: turn.toolResults } } : {}),
         },
@@ -304,7 +305,7 @@ export function buildKiroRequest(
   const currentMessage: KiroUserInputMessage & { modelId: string } = {
     content: current.content,
     modelId: wireModelId,
-    origin: wireClient === "cli" ? "KIRO_CLI" : "AI_EDITOR",
+    origin,
     ...(current.images.length ? { images: current.images } : {}),
     userInputMessageContext: {
       envState: {
@@ -336,12 +337,10 @@ export function buildKiroRequest(
       throw new Error(`Kiro ${wireModelId} does not support reasoning effort ${JSON.stringify(reasoning)}`);
     }
     const effort = reasoning as KiroEffort;
-    let nativeField: "reasoning" | "thinking_output_config" | undefined;
-    if ((wireModelId === "gpt-5.6-terra" || wireModelId === "gpt-5.6-luna") && effort === "xhigh") {
-      nativeField = undefined;
-    } else {
-      nativeField = NATIVE_EFFORT_FIELDS[wireModelId];
-    }
+    // Terra and Luna xhigh use the bounded thinking tags instead of a native field.
+    const nativeField = (wireModelId === "gpt-5.6-terra" || wireModelId === "gpt-5.6-luna") && effort === "xhigh"
+      ? undefined
+      : NATIVE_EFFORT_FIELDS[wireModelId];
 
     if (nativeField === "reasoning") {
       additionalModelRequestFields = { reasoning: { effort } };
@@ -374,33 +373,5 @@ export function buildKiroRequest(
     },
     ...(additionalModelRequestFields ? { additionalModelRequestFields } : {}),
   };
-  return { payload, registry, omittedTools: catalog.omitted };
-}
-
-export function allKiroEntries(payload: KiroRequestPayload): KiroHistoryEntry[] {
-  return [
-    ...(payload.conversationState.history ?? []),
-    { userInputMessage: payload.conversationState.currentMessage.userInputMessage },
-  ];
-}
-
-export function validateKiroConversation(payload: KiroRequestPayload): void {
-  let previous: "user" | "assistant" | undefined;
-  for (const entry of allKiroEntries(payload)) {
-    const user = entry.userInputMessage;
-    const assistant = entry.assistantResponseMessage;
-    if (Boolean(user) === Boolean(assistant)) throw new Error("Kiro entry must contain exactly one role");
-    const role = user ? "user" : "assistant";
-    if (role === previous) throw new Error(`Kiro roles must alternate; repeated ${role}`);
-    previous = role;
-    if (user) {
-      if (!user.content.trim() && !user.userInputMessageContext?.toolResults?.length && !user.images?.length) throw new Error("Kiro user message is empty");
-      for (const { toolUseId, content } of user.userInputMessageContext?.toolResults ?? []) {
-        if (!toolUseId) throw new Error("Kiro tool result is missing its id");
-        if (!content.length || content.some(block => !block.text.trim())) throw new Error(`Kiro tool result is empty ${toolUseId}`);
-      }
-    } else {
-      if (!assistant?.content.trim() && !assistant?.toolUses?.length) throw new Error("Kiro assistant message is empty");
-    }
-  }
+  return { payload, registry };
 }

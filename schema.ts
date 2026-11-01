@@ -1,8 +1,8 @@
 import { createHash } from "node:crypto";
 import type { JsonRecord, OmpTool, ToolNameRegistry, KiroToolSpecification } from "./types";
 
-export const MAX_KIRO_TOOL_COUNT = 48;
-export const MAX_KIRO_TOOL_CATALOG_BYTES = 96_000;
+const MAX_KIRO_TOOL_COUNT = 48;
+const MAX_KIRO_TOOL_CATALOG_BYTES = 96_000;
 const DEFAULT_DESCRIPTION_LIMIT = 1_024;
 const GPT_56_SOL_DESCRIPTION_LIMIT = 9_216;
 
@@ -44,25 +44,21 @@ function isRecord(value: unknown): value is JsonRecord {
   return typeof value === "object" && value !== null && !Array.isArray(value);
 }
 
-function cloneJson<T>(value: T): T {
-  return structuredClone(value);
-}
-
-export function toolParametersToJsonSchema(parameters: unknown): JsonRecord {
+function toolParametersToJsonSchema(parameters: unknown): JsonRecord {
   if (typeof parameters === "function") {
     const candidate = parameters as unknown as {
       toJsonSchema?: (options?: unknown) => unknown;
     };
     if (typeof candidate.toJsonSchema === "function") {
-      const raw = candidate.toJsonSchema({ target: "draft-2020-12", fallback: (ctx: any) => ctx?.base ?? {} });
+      const raw = candidate.toJsonSchema({ target: "draft-2020-12", fallback: (ctx: unknown) => (isRecord(ctx) ? ctx.base : undefined) ?? {} });
       if (isRecord(raw)) {
-        const cloned = cloneJson(raw);
+        const cloned = structuredClone(raw);
         delete cloned.$schema;
         return cloned;
       }
     }
   }
-  if (isRecord(parameters)) return cloneJson(parameters);
+  if (isRecord(parameters)) return structuredClone(parameters);
   return { type: "object", properties: {} };
 }
 
@@ -145,7 +141,6 @@ export function createToolNameRegistry(): ToolNameRegistry {
     restore(name: string): string {
       return reverse.get(name) ?? name;
     },
-    nameMap: reverse,
   };
 }
 
@@ -167,7 +162,7 @@ export function buildKiroToolCatalog(
   modelId: string,
   registry = createToolNameRegistry(),
   reserveNames: readonly string[] = [],
-): { tools: KiroToolSpecification[]; omitted: string[]; registry: ToolNameRegistry } {
+): { tools: KiroToolSpecification[]; omitted: string[] } {
   const limit = descriptionLimit(modelId);
   const entries = tools.map((tool, index) => ({
     index,
@@ -184,11 +179,15 @@ export function buildKiroToolCatalog(
   }));
   const reserve = new Set(reserveNames);
   const candidates = entries.toSorted((a, b) => Number(reserve.has(b.originalName)) - Number(reserve.has(a.originalName)) || a.index - b.index);
+  const encoder = new TextEncoder();
   const accepted: typeof entries = [];
+  // Serialized catalog size is the JSON array: brackets, entries, and one comma between each pair.
+  let catalogBytes = 2;
   for (const entry of candidates) {
-    const projected = [...accepted, entry].map(item => item.converted);
-    if (projected.length > MAX_KIRO_TOOL_COUNT) continue;
-    if (new TextEncoder().encode(JSON.stringify(projected)).byteLength > MAX_KIRO_TOOL_CATALOG_BYTES) continue;
+    if (accepted.length >= MAX_KIRO_TOOL_COUNT) continue;
+    const projectedBytes = catalogBytes + encoder.encode(JSON.stringify(entry.converted)).byteLength + (accepted.length ? 1 : 0);
+    if (projectedBytes > MAX_KIRO_TOOL_CATALOG_BYTES) continue;
+    catalogBytes = projectedBytes;
     accepted.push(entry);
   }
   accepted.sort((a, b) => a.index - b.index);
@@ -196,22 +195,5 @@ export function buildKiroToolCatalog(
   return {
     tools: accepted.map(item => item.converted),
     omitted: entries.filter(item => !acceptedNames.has(item.originalName)).map(item => item.originalName),
-    registry,
   };
-}
-
-export function assertKiroSchemaSafe(value: unknown, inSchemaMap = false): void {
-  if (Array.isArray(value)) {
-    for (const item of value) assertKiroSchemaSafe(item, false);
-    return;
-  }
-  if (!isRecord(value)) return;
-  for (const [key, child] of Object.entries(value)) {
-    if (!inSchemaMap && REJECTED_SCHEMA_KEYS.has(key)) throw new Error(`Kiro schema still contains rejected keyword ${key}`);
-    if (SCHEMA_MAP_KEYS.has(key) && isRecord(child)) {
-      for (const schema of Object.values(child)) assertKiroSchemaSafe(schema, false);
-    } else {
-      assertKiroSchemaSafe(child, false);
-    }
-  }
 }

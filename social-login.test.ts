@@ -110,6 +110,19 @@ describe("Kiro social browser login", () => {
     callback.searchParams.set("login_option", "builderid");
     callback.searchParams.set("issuer_url", "https://view.awsapps.com/start/");
     callback.searchParams.set("idc_region", "us-east-1");
+    // Forged issuer, region, or duplicated params are rejected before the device-login handoff.
+    for (const [key, value] of [
+      ["issuer_url", "https://evil.example/start/"],
+      ["issuer_url", "https://user@view.awsapps.com/start/"],
+      ["idc_region", "us-east-1.evil"],
+    ] as const) {
+      const forged = new URL(callback);
+      forged.searchParams.set(key, value);
+      expect((await fetch(forged)).status).toBe(400);
+    }
+    const duplicated = new URL(callback);
+    duplicated.searchParams.append("state", auth.searchParams.get("state")!);
+    expect((await fetch(duplicated)).status).toBe(400);
     expect((await fetch(callback)).status).toBe(200);
     expect((await login).access).toBe("builder-access");
   });
@@ -170,34 +183,41 @@ describe("Kiro social browser login", () => {
     expect(exchangeCount).toBe(1);
   });
 
-  test("uses manual callback input when port 3128 is occupied", async () => {
+  test("uses a pasted callback URL when port 3128 is occupied and rejects forged ones", async () => {
     const occupied = Bun.serve({ hostname: "127.0.0.1", port: 3128, fetch: () => new Response("occupied") });
     let occupiedIpv6: ReturnType<typeof Bun.serve> | undefined;
     try {
       occupiedIpv6 = Bun.serve({ hostname: "::1", port: 3128, fetch: () => new Response("occupied") });
-    } catch {}
-    let authUrl = "";
-    const ready = deferred<void>();
+    } catch {
+      // This host has no IPv6 loopback; the IPv4 listener alone occupies the port.
+    }
     const fetchImpl = Object.assign(async () => new Response(JSON.stringify({
       accessToken: "a",
       refreshToken: "r",
       expiresIn: 3600,
     }), { status: 200 }), { preconnect: globalThis.fetch.preconnect });
-    try {
-      const login = loginWithSocialProvider("github", {
+    const pasted = (paste: (authUrl: string) => string) => {
+      const ready = deferred<string>();
+      return loginWithSocialProvider("github", {
         fetch: fetchImpl,
-        onAuth(info) {
-          authUrl = info.url;
-          ready.resolve();
-        },
-        onManualCodeInput: async () => {
-          await ready.promise;
-          return "a=b";
-        },
+        onAuth(info) { ready.resolve(info.url); },
+        onManualCodeInput: async () => paste(await ready.promise),
       });
-      await ready.promise;
-      const credentials = await login;
+    };
+    try {
+      const credentials = await pasted(authUrl => callbackUrl(authUrl, "github"));
       expect(credentials.access).toBe("a");
+      await expect(pasted(authUrl => {
+        const url = new URL(callbackUrl(authUrl, "github"));
+        url.searchParams.set("state", "forged");
+        return url.toString();
+      })).rejects.toThrow(/state is invalid/);
+      await expect(pasted(authUrl => callbackUrl(authUrl, "github").replace("http://127.0.0.1:3128", "https://evil.example")))
+        .rejects.toThrow(/callback URL is invalid/);
+      await expect(pasted(authUrl => callbackUrl(authUrl, "github").replace("http://", "https://")))
+        .rejects.toThrow(/callback URL is invalid/);
+      await expect(pasted(authUrl => callbackUrl(authUrl, "github").replace("127.0.0.1", "evil.example")))
+        .rejects.toThrow(/callback URL is invalid/);
     } finally {
       occupied.stop(true);
       occupiedIpv6?.stop(true);

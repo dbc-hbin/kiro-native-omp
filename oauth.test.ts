@@ -30,22 +30,71 @@ test("social refresh uses Kiro Desktop refresh and preserves metadata", async ()
   expect(requestBody).toBe(JSON.stringify({ refreshToken: "old-refresh" }));
   expect(requestHeaders?.get("user-agent")).toBe("KiroIDE-1.1.70-machine-1");
   expect(refreshed.kiro).toEqual(original.kiro);
+  expect(refreshed.access).toBe("new-access");
+  expect(refreshed.refresh).toBe("new-refresh");
   expect(refreshed.expires).toBeGreaterThan(Date.now());
   expect(refreshed.expires).toBeLessThan(Date.now() + 3600_000);
 });
 
-test("an unexpired credential survives a transient refresh failure", async () => {
+test("an unexpired credential survives a transient refresh failure and backs off", async () => {
   const original = {
     access: "old-access",
     refresh: "old-refresh",
     expires: Date.now() + 120_000,
     kiro: { authType: "kiro_desktop" as const, machineId: "machine-1" },
   };
-  const fetchImpl = Object.assign(async () => new Response(JSON.stringify({ error: "temporarily_unavailable" }), { status: 503 }), {
+  let calls = 0;
+  const fetchImpl = Object.assign(async () => {
+    calls++;
+    return new Response(JSON.stringify({ error: "temporarily_unavailable" }), { status: 503 });
+  }, { preconnect: globalThis.fetch.preconnect });
+  await expect(refreshKiroCredential(original, fetchImpl)).resolves.toBe(original);
+  // Within the backoff window the still-valid token is reused without another request.
+  await expect(refreshKiroCredential(original, fetchImpl)).resolves.toBe(original);
+  expect(calls).toBe(1);
+});
+
+test("refresh failures that cannot reuse the token reject", async () => {
+  const respond = (status: number, body: unknown) => Object.assign(async () => new Response(JSON.stringify(body), { status }), {
     preconnect: globalThis.fetch.preconnect,
   });
-  await expect(refreshKiroCredential(original, fetchImpl)).resolves.toBe(original);
-  await expect(refreshKiroCredential(original, fetchImpl)).resolves.toBe(original);
+  const credential = (expires: number) => ({
+    access: "old-access", refresh: "old-refresh", expires, kiro: { authType: "kiro_desktop" as const },
+  });
+  await expect(refreshKiroCredential(credential(Date.now() - 1), respond(503, { error: "temporarily_unavailable" })))
+    .rejects.toThrow(/HTTP 503/);
+  await expect(refreshKiroCredential(credential(Date.now() + 120_000), respond(400, { error: "invalid_grant" })))
+    .rejects.toThrow(/HTTP 400 \(invalid_grant\)/);
+});
+
+test("Builder ID refresh uses the AWS OIDC token endpoint with the registered client", async () => {
+  let requestUrl = "";
+  let requestBody: Record<string, unknown> = {};
+  const fetchImpl = Object.assign(async (input: string | URL | Request, init?: RequestInit) => {
+    requestUrl = String(input);
+    requestBody = JSON.parse(String(init?.body));
+    return new Response(JSON.stringify({ accessToken: "oidc-access", expiresIn: 3600 }), { status: 200 });
+  }, { preconnect: globalThis.fetch.preconnect });
+  const original = {
+    access: "old-access",
+    refresh: "old-refresh",
+    expires: Date.now() + 120_000,
+    kiro: { authType: "aws_sso_oidc" as const, ssoRegion: "eu-west-1", clientId: "client", clientSecret: "secret" },
+  };
+  const refreshed = await refreshKiroCredential(original, fetchImpl);
+  expect(requestUrl).toBe("https://oidc.eu-west-1.amazonaws.com/token");
+  expect(requestBody).toEqual({ clientId: "client", clientSecret: "secret", grantType: "refresh_token", refreshToken: "old-refresh" });
+  expect(refreshed.access).toBe("oidc-access");
+  // OIDC omits a rotated refresh token here, so the original one is kept.
+  expect(refreshed.refresh).toBe("old-refresh");
+
+  const missingClient = { ...original, kiro: { authType: "aws_sso_oidc" as const } };
+  await expect(refreshKiroCredential(missingClient, fetchImpl)).rejects.toThrow(/refresh metadata is missing/);
+  const noExpiry = Object.assign(async () => new Response(JSON.stringify({ accessToken: "oidc-access" }), { status: 200 }), {
+    preconnect: globalThis.fetch.preconnect,
+  });
+  // Unlike Kiro Desktop, OIDC must report expiresIn.
+  await expect(refreshKiroCredential(original, noExpiry)).rejects.toThrow(/token refresh failed/);
 });
 
 test("unified Builder ID callback completes the AWS OIDC device flow", async () => {
@@ -61,6 +110,8 @@ test("unified Builder ID callback completes the AWS OIDC device flow", async () 
       interval: 0,
       expiresIn: 60,
     }), { status: 200 }),
+    // The device poll keeps waiting through pending approval before the token arrives.
+    new Response(JSON.stringify({ error: "authorization_pending" }), { status: 400 }),
     new Response(JSON.stringify({
       accessToken: `header.${Buffer.from(JSON.stringify({ email: "builder@example.com" })).toString("base64url")}.signature`,
       refreshToken: "builder-refresh",

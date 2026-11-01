@@ -1,3 +1,4 @@
+import { AWS_REGION, IDE_VERSION } from "./constants";
 import type { KiroCredential, KiroMetadata } from "./oauth";
 
 export type SocialLoginProvider = "google" | "github";
@@ -24,26 +25,13 @@ const CALLBACK_PATH = "/oauth/callback";
 const BUILDER_CALLBACK_PATH = "/signin/callback";
 const CALLBACK_PORT = "3128";
 const FLOW_TIMEOUT_MS = 10 * 60_000;
-const IDE_VERSION = "1.1.70";
 
 function randomUrlSafe(bytes: number): string {
-  const data = new Uint8Array(bytes);
-  crypto.getRandomValues(data);
-  let binary = "";
-  for (const byte of data) binary += String.fromCharCode(byte);
-  return btoa(binary).replaceAll("+", "-").replaceAll("/", "_").replace(/=+$/, "");
+  return Buffer.from(crypto.getRandomValues(new Uint8Array(bytes))).toString("base64url");
 }
 
 async function codeChallenge(verifier: string): Promise<string> {
-  const digest = await crypto.subtle.digest("SHA-256", new TextEncoder().encode(verifier));
-  const bytes = new Uint8Array(digest);
-  let binary = "";
-  for (const byte of bytes) binary += String.fromCharCode(byte);
-  return btoa(binary).replaceAll("+", "-").replaceAll("/", "_").replace(/=+$/, "");
-}
-
-function optionForProvider(provider: SocialLoginProvider): string {
-  return provider;
+  return Buffer.from(await crypto.subtle.digest("SHA-256", new TextEncoder().encode(verifier))).toString("base64url");
 }
 
 function providerLabel(provider: RequestedProvider): string {
@@ -52,7 +40,7 @@ function providerLabel(provider: RequestedProvider): string {
 }
 
 function exchangeRedirectUri(provider: SocialLoginProvider): string {
-  return `${REDIRECT_URI}${CALLBACK_PATH}?login_option=${optionForProvider(provider)}`;
+  return `${REDIRECT_URI}${CALLBACK_PATH}?login_option=${provider}`;
 }
 
 function validBuilderStartUrl(value: string): boolean {
@@ -69,19 +57,11 @@ function validBuilderStartUrl(value: string): boolean {
   }
 }
 
-function validRegion(value: string): boolean {
-  return /^[a-z]{2}(?:-gov)?-[a-z]+-\d$/.test(value);
-}
-
 function safeErrorCode(value: unknown): string | undefined {
   if (typeof value !== "string") return undefined;
   return ["access_denied", "invalid_client", "invalid_grant", "invalid_request", "server_error", "temporarily_unavailable"].includes(value)
     ? value
     : undefined;
-}
-
-function callbackError(message: string): Error {
-  return new Error(message);
 }
 
 function callbackParams(
@@ -90,14 +70,14 @@ function callbackParams(
   state: string,
 ): { params: URLSearchParams; provider: CallbackProvider } {
   const value = input.trim();
-  if (!value) throw callbackError("Kiro sign-in callback is empty");
+  if (!value) throw new Error("Kiro sign-in callback is empty");
 
   let params: URLSearchParams;
   try {
     if (value.startsWith("http://") || value.startsWith("https://")) {
       const url = new URL(value);
       if (url.protocol !== "http:" || url.port !== CALLBACK_PORT || !["localhost", "127.0.0.1", "[::1]"].includes(url.hostname) || ![CALLBACK_PATH, BUILDER_CALLBACK_PATH].includes(url.pathname) || url.hash || url.username || url.password) {
-        throw callbackError("Kiro sign-in callback URL is invalid");
+        throw new Error("Kiro sign-in callback URL is invalid");
       }
       params = url.searchParams;
     } else {
@@ -105,7 +85,7 @@ function callbackParams(
       if (!queryLike) {
         params = new URLSearchParams({
           state,
-          ...(provider ? { login_option: optionForProvider(provider) } : {}),
+          ...(provider ? { login_option: provider } : {}),
           code: value,
         });
       } else {
@@ -114,33 +94,33 @@ function callbackParams(
     }
   } catch (error) {
     if (error instanceof Error && error.message.startsWith("Kiro sign-in callback")) throw error;
-    throw callbackError("Kiro sign-in callback URL is invalid");
+    throw new Error("Kiro sign-in callback URL is invalid");
   }
 
   if (params.getAll("state").length !== 1 || params.get("state") !== state) {
-    throw callbackError("Kiro sign-in callback state is invalid");
+    throw new Error("Kiro sign-in callback state is invalid");
   }
   const callbackProvider = params.get("login_option");
   if (params.getAll("login_option").length !== 1 || (callbackProvider !== "google" && callbackProvider !== "github" && callbackProvider !== "builderid")) {
-    throw callbackError("Kiro sign-in callback provider is invalid");
+    throw new Error("Kiro sign-in callback provider is invalid");
   }
-  if (provider && callbackProvider !== optionForProvider(provider)) {
-    throw callbackError("Kiro sign-in callback provider is invalid");
+  if (provider && callbackProvider !== provider) {
+    throw new Error("Kiro sign-in callback provider is invalid");
   }
   if (callbackProvider === "builderid") {
     const startUrl = params.get("issuer_url") ?? "";
     const region = params.get("idc_region") ?? "";
     if (params.getAll("issuer_url").length !== 1 || !validBuilderStartUrl(startUrl)) {
-      throw callbackError("Kiro Builder ID callback start URL is invalid");
+      throw new Error("Kiro Builder ID callback start URL is invalid");
     }
-    if (params.getAll("idc_region").length !== 1 || !validRegion(region)) {
-      throw callbackError("Kiro Builder ID callback region is invalid");
+    if (params.getAll("idc_region").length !== 1 || !AWS_REGION.test(region)) {
+      throw new Error("Kiro Builder ID callback region is invalid");
     }
   }
   if (params.getAll("code").length > 1 || params.getAll("error").length > 1) {
-    throw callbackError("Kiro sign-in callback is invalid");
+    throw new Error("Kiro sign-in callback is invalid");
   }
-  return { params, provider: callbackProvider as CallbackProvider };
+  return { params, provider: callbackProvider };
 }
 
 async function parseJson(response: Response): Promise<Record<string, unknown>> {
@@ -233,7 +213,7 @@ async function loginWithBrowserProvider(provider: RequestedProvider, callbacks: 
   authorizationUrl.searchParams.set("code_challenge_method", "S256");
   authorizationUrl.searchParams.set("state", state);
   authorizationUrl.searchParams.set("redirect_from", "KiroIDE");
-  if (provider) authorizationUrl.searchParams.set("signin_methods", optionForProvider(provider));
+  if (provider) authorizationUrl.searchParams.set("signin_methods", provider);
 
   callbacks.onProgress?.(`Preparing ${providerLabel(provider)} sign-in...`);
 
@@ -263,12 +243,7 @@ async function loginWithBrowserProvider(provider: RequestedProvider, callbacks: 
   signal?.addEventListener("abort", parentAbort, { once: true });
   let abortHandler: (() => void) | undefined;
   let finished = false;
-  let resolveResult: (value: KiroCredential) => void = () => {};
-  let rejectResult: (reason?: unknown) => void = () => {};
-  const result = new Promise<KiroCredential>((resolve, reject) => {
-    resolveResult = resolve;
-    rejectResult = reject;
-  });
+  const { promise: result, resolve: resolveResult, reject: rejectResult } = Promise.withResolvers<KiroCredential>();
 
   const cleanup = () => {
     if (timer) clearTimeout(timer);
@@ -284,8 +259,7 @@ async function loginWithBrowserProvider(provider: RequestedProvider, callbacks: 
     rejectResult(error);
   };
   const complete = async (urlOrInput: string): Promise<"accepted" | "duplicate"> => {
-    const callback = callbackParams(urlOrInput, provider, state);
-    const { params, provider: selectedProvider } = callback;
+    const { params, provider: selectedProvider } = callbackParams(urlOrInput, provider, state);
     if (claimed) return "duplicate";
     claimed = true;
     const callbackErrorValue = params.get("error");
@@ -368,4 +342,4 @@ export async function loginWithSocialProvider(provider: SocialLoginProvider, cal
   return loginWithBrowserProvider(provider, callbacks);
 }
 
-export { CALLBACK_PATH, REDIRECT_URI, TOKEN_URL, exchangeRedirectUri };
+export { exchangeRedirectUri };

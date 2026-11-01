@@ -1,7 +1,5 @@
 import type { KiroEffort } from "./constants";
 
-export type { KiroEffort };
-
 export type JsonRecord = Record<string, unknown>;
 
 export interface OmpTool {
@@ -146,13 +144,11 @@ export interface KiroRequestPayload {
 export interface ToolNameRegistry {
   alias(name: string): string;
   restore(name: string): string;
-  readonly nameMap: Map<string, string>;
 }
 
 export interface BuiltKiroRequest {
   payload: KiroRequestPayload;
   registry: ToolNameRegistry;
-  omittedTools: string[];
 }
 
 export interface OmpUsage {

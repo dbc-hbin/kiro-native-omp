@@ -1,10 +1,34 @@
 import { describe, expect, test } from "bun:test";
 import { KIRO_EFFORTS, type KiroEffort } from "./constants";
 import kiroNativeExtension from "./index";
-import { buildKiroRequest, validateKiroConversation } from "./messages";
-import { refreshKiroCredential } from "./oauth";
+import { buildKiroRequest } from "./messages";
 import { buildKiroToolCatalog, createToolNameRegistry, ensureKiroRootObject, sanitizeKiroSchema } from "./schema";
-import type { OmpContext, StreamOptionsLike } from "./types";
+import type { KiroRequestPayload, OmpContext, StreamOptionsLike } from "./types";
+
+// Kiro's conversation invariants: one role per entry, alternating roles, and no empty turns or tool results.
+function validateKiroConversation(payload: KiroRequestPayload): void {
+  let previous: "user" | "assistant" | undefined;
+  for (const entry of [
+    ...(payload.conversationState.history ?? []),
+    { userInputMessage: payload.conversationState.currentMessage.userInputMessage },
+  ]) {
+    const user = entry.userInputMessage;
+    const assistant = "assistantResponseMessage" in entry ? entry.assistantResponseMessage : undefined;
+    if (Boolean(user) === Boolean(assistant)) throw new Error("Kiro entry must contain exactly one role");
+    const role = user ? "user" : "assistant";
+    if (role === previous) throw new Error(`Kiro roles must alternate; repeated ${role}`);
+    previous = role;
+    if (user) {
+      if (!user.content.trim() && !user.userInputMessageContext?.toolResults?.length && !user.images?.length) throw new Error("Kiro user message is empty");
+      for (const { toolUseId, content } of user.userInputMessageContext?.toolResults ?? []) {
+        if (!toolUseId) throw new Error("Kiro tool result is missing its id");
+        if (!content.length || content.some(block => !block.text.trim())) throw new Error(`Kiro tool result is empty ${toolUseId}`);
+      }
+    } else if (!assistant?.content.trim() && !assistant?.toolUses?.length) {
+      throw new Error("Kiro assistant message is empty");
+    }
+  }
+}
 
 describe("Kiro native OMP translation", () => {
   test("sanitizes schema keywords without deleting properties named format/pattern", () => {
@@ -55,9 +79,24 @@ describe("Kiro native OMP translation", () => {
       parameters: { type: "object", properties: { value: { type: "string", minLength: 1 } } },
     }));
     const built = buildKiroToolCatalog(tools, "gpt-5.6-terra");
-    expect(built.tools.length).toBeLessThanOrEqual(48);
+    // Descriptions truncate to 1024 chars, so the 48-tool count cap binds before the byte cap.
+    expect(built.tools).toHaveLength(48);
     expect(new TextEncoder().encode(JSON.stringify(built.tools)).byteLength).toBeLessThanOrEqual(96_000);
-    expect(built.omitted.length).toBeGreaterThan(0);
+    expect(built.omitted).toEqual(tools.slice(48).map(tool => tool.name));
+  });
+
+  test("the byte budget counts the serialized catalog exactly, separators included", () => {
+    const tool = (i: number, length: number) => ({ name: `t${String(i).padStart(2, "0")}`, description: "y".repeat(length), parameters: { type: "object", properties: {} } });
+    const size = (specs: unknown[]) => new TextEncoder().encode(JSON.stringify(specs)).byteLength;
+    // Size descriptions so all 11 tools serialize to 96_001 bytes: one over the 96_000 budget.
+    // Measured with a one-char description; an empty one falls back to "Tool: <name>".
+    const fixed = size([buildKiroToolCatalog([tool(0, 1)], "gpt-5.6-sol").tools[0]]) - 2 - 1;
+    const descriptions = 96_001 - 2 - 10 - 11 * fixed;
+    const tools = Array.from({ length: 11 }, (_, i) => tool(i, Math.floor(descriptions / 11) + (i < descriptions % 11 ? 1 : 0)));
+    expect(size(tools.map(t => buildKiroToolCatalog([t], "gpt-5.6-sol").tools[0]))).toBe(96_001);
+    const built = buildKiroToolCatalog(tools, "gpt-5.6-sol");
+    expect(built.omitted).toEqual(["t10"]);
+    expect(size(built.tools)).toBeLessThanOrEqual(96_000);
   });
 
   test("keeps eval admitted when the catalog is over budget", () => {
@@ -305,25 +344,6 @@ describe("Kiro native OMP translation", () => {
     expect(() => buildKiroRequest(context("image/png", "AA"), "gpt-5.6-sol")).toThrow(/canonical base64/);
   });
 
-  test("OAuth refresh preserves Kiro private metadata", async () => {
-    const original = {
-      access: "a",
-      refresh: "r",
-      expires: 1,
-      accountId: "id",
-      kiro: { profileArn: "arn:aws:codewhisperer:us-east-1:123456789012:profile/X", clientId: "c", clientSecret: "s", authType: "kiro_desktop" as const },
-    };
-    const fetchImpl = Object.assign(async () => new Response(JSON.stringify({
-      accessToken: "new-access",
-      refreshToken: "new-refresh",
-      expiresIn: 3600,
-    }), { status: 200, headers: { "content-type": "application/json" } }), { preconnect: globalThis.fetch.preconnect });
-    const refreshed = await refreshKiroCredential(original, fetchImpl);
-    expect(refreshed.kiro).toEqual(original.kiro);
-    expect(refreshed.refresh).toBe("new-refresh");
-    expect(refreshed.access).toBe("new-access");
-  });
-
   test("translates selected model IDs to expected wire modelId for Kiro", () => {
     const context: OmpContext = {
       messages: [{ role: "user", content: "hello" }],
@@ -333,7 +353,10 @@ describe("Kiro native OMP translation", () => {
       { selected: "kiro-auto", expected: "auto" },
       { selected: "claude-opus-5.5", expected: "claude-opus-5.5" },
       { selected: "gpt-6-sol", expected: "gpt-6-sol" },
-      { selected: "gpt-6-luna", expected: "gpt-6-luna" },
+      { selected: "kiro/claude-sonnet-4-5", expected: "claude-sonnet-4.5" },
+      { selected: "claude-sonnet-4-5-20250929", expected: "claude-sonnet-4.5" },
+      { selected: "claude-opus-5-high", expected: "claude-opus-5" },
+      { selected: "claude-4-5-sonnet", expected: "claude-sonnet-4.5" },
     ] as const;
 
     for (const { selected, expected } of cases) {
@@ -504,6 +527,12 @@ describe("Kiro native OMP translation", () => {
     const noEffort = buildKiroRequest(context, "gpt-5.6-sol");
     expect(noEffort.payload.additionalModelRequestFields).toBeUndefined();
     expect(noEffort.payload.conversationState.currentMessage.userInputMessage.content).toBe("Standard prompt");
+    // With no prior user turn, the system prompt prefixes the current message.
+    const withSystem = buildKiroRequest({ ...context, systemPrompt: "Be concise" }, "gpt-5.6-sol");
+    expect(withSystem.payload.conversationState.currentMessage.userInputMessage.content).toBe("Be concise\n\nStandard prompt");
+    const forcedOff = buildKiroRequest(context, "kiro-auto", { reasoning: "high", forceReasoningOff: true });
+    expect(forcedOff.payload.additionalModelRequestFields).toBeUndefined();
+    expect(forcedOff.payload.conversationState.currentMessage.userInputMessage.content).toBe("Standard prompt");
   });
 
   test("leaves continuation messages unmodified with emulated effort active", () => {

@@ -17,7 +17,7 @@ import {
   streamSimple,
   type Tool,
 } from "@oh-my-pi/pi-ai";
-import { encodeEventFrame, framesToChunkedResponse } from "./eventstream";
+import { encodeEventFrame, framesToChunkedResponse } from "./eventstream-fixture";
 import kiroNativeExtension from "./index";
 import type { kiroOAuthProvider } from "./oauth";
 import { streamKiro } from "./stream";
@@ -290,7 +290,7 @@ test("Kiro rejecting the model surfaces as an OMP error result with the HTTP sta
 });
 
 test("thinking-only Kiro completions reach OMP as retryable empty responses", async () => {
-  for (const reasoning of [{ signature: "opaque-proof" }, { text: "Still reasoning" }]) {
+  for (const reasoning of [{ signature: "opaque-proof" }, { text: "Still reasoning" }, { text: "private reasoning", signature: "opaque-proof" }]) {
     const endpoint = kiroEndpoint([[
       encodeEventFrame("reasoningContentEvent", reasoning),
       encodeEventFrame("metadataEvent", { stopReason: "END_TURN" }),
@@ -365,9 +365,11 @@ test("a transient Kiro rate limit is retried inside the provider and the turn co
   }).result();
   expect(result.stopReason).toBe("stop");
   expect(result.content).toEqual([{ type: "text", text: "OK" }]);
-  // Server Retry-After wins; otherwise exponential backoff from 2s.
-  expect(waits).toEqual([3_000, 4_000]);
-  expect(endpoint.attempts).toEqual(["attempt=1; max=3", "attempt=2; max=3", "attempt=3; max=3"]);
+  // Server Retry-After wins; otherwise jittered exponential backoff from 2s (50-100% of 4s here).
+  expect(waits[0]).toBe(3_000);
+  expect(waits[1]).toBeGreaterThanOrEqual(2_000);
+  expect(waits[1]).toBeLessThanOrEqual(4_000);
+  expect(endpoint.attempts).toEqual(["attempt=1; max=5", "attempt=2; max=5", "attempt=3; max=5"]);
   const invocationId = endpoint.invocationIds[0];
   expect(invocationId).toEqual(expect.any(String));
   expect(endpoint.invocationIds).toEqual([invocationId, invocationId, invocationId]);
@@ -379,15 +381,93 @@ test("a transient Kiro rate limit is retried inside the provider and the turn co
   expect(endpoint.invocationIds[3]).not.toBe(invocationId);
 });
 
-test("a rate limit that outlasts the retry budget reaches OMP as a 429 error", async () => {
-  const endpoint = scriptedFetch([() => throttled(), () => throttled(), () => throttled()]);
-  const result = await streamSimple(model, { messages: [{ role: "user", content: "hi", timestamp: 1 }] }, {
-    apiKey: "access-token", fetch: endpoint.fetch, providerRetryWait: async () => {},
+test("concurrent requests on one account are capped and queued until a slot frees", async () => {
+  let inFlight = 0;
+  let peak = 0;
+  const gates: Array<() => void> = [];
+  let entryWaiter: { count: number; resolve: () => void } | undefined;
+  const entries = (count: number) => {
+    if (gates.length >= count) return Promise.resolve();
+    const { promise, resolve } = Promise.withResolvers<void>();
+    entryWaiter = { count, resolve };
+    return promise;
+  };
+  const fetchImpl = Object.assign(async () => {
+    peak = Math.max(peak, ++inFlight);
+    const { promise, resolve } = Promise.withResolvers<void>();
+    gates.push(resolve);
+    if (entryWaiter && gates.length >= entryWaiter.count) entryWaiter.resolve();
+    await promise;
+    inFlight--;
+    return framesToChunkedResponse([encodeEventFrame("assistantResponseEvent", { content: "OK" })]);
+  }, { preconnect: globalThis.fetch.preconnect });
+  const runs = Array.from({ length: 6 }, (_, i) => streamSimple(model, { messages: [{ role: "user", content: `hi ${i}`, timestamp: 1 }] }, {
+    apiKey: "shared-account", fetch: fetchImpl,
+  }).result());
+  const other = streamSimple(model, { messages: [{ role: "user", content: "other", timestamp: 1 }] }, {
+    apiKey: "other-account", fetch: fetchImpl,
   }).result();
-  expect(result.stopReason).toBe("error");
-  expect(result.errorStatus).toBe(429);
-  expect(result.errorMessage).toContain("USER_REQUEST_RATE_EXCEEDED");
-  expect(endpoint.attempts).toHaveLength(3);
+  // Hold every admitted request until the shared account's 4 slots and the other account's slot are all taken.
+  await entries(5);
+  // Each release lets one queued request start; drain until every request has been answered.
+  for (let released = 0; released < 7; released++) {
+    await entries(1);
+    gates.shift()!();
+  }
+  const results = await Promise.all([...runs, other]);
+  expect(results.every(result => result.stopReason === "stop")).toBe(true);
+  // 4 slots for the shared account plus 1 for the independent account.
+  expect(peak).toBe(5);
+});
+
+test("an HTTP-date Retry-After is honored as the wait before resending", async () => {
+  const endpoint = scriptedFetch([
+    () => throttled({ "retry-after": new Date(Date.now() + 5_000).toUTCString() }),
+    () => framesToChunkedResponse([encodeEventFrame("assistantResponseEvent", { content: "OK" })]),
+  ]);
+  const waits: number[] = [];
+  const result = await streamSimple(model, { messages: [{ role: "user", content: "hi", timestamp: 1 }] }, {
+    apiKey: "access-token", fetch: endpoint.fetch, providerRetryWait: async delayMs => { waits.push(delayMs); },
+  }).result();
+  expect(result.stopReason).toBe("stop");
+  // toUTCString has second precision, so the wait lands within the second before the date.
+  expect(waits[0]).toBeGreaterThan(3_000);
+  expect(waits[0]).toBeLessThanOrEqual(5_000);
+});
+
+test("a request aborted while queued for an account slot never reaches Kiro and frees the queue", async () => {
+  const gates: Array<() => void> = [];
+  let sent = 0;
+  let entryWaiter: { count: number; resolve: () => void } | undefined;
+  const fetchImpl = Object.assign(async () => {
+    sent++;
+    const { promise, resolve } = Promise.withResolvers<void>();
+    gates.push(resolve);
+    if (entryWaiter && gates.length >= entryWaiter.count) entryWaiter.resolve();
+    await promise;
+    return framesToChunkedResponse([encodeEventFrame("assistantResponseEvent", { content: "OK" })]);
+  }, { preconnect: globalThis.fetch.preconnect });
+  const run = (signal?: AbortSignal) => streamSimple(model, { messages: [{ role: "user", content: "hi", timestamp: 1 }] }, {
+    apiKey: "queued-account", fetch: fetchImpl, signal,
+  }).result();
+  const admitted = Array.from({ length: 4 }, () => run());
+  const { promise: allIn, resolve } = Promise.withResolvers<void>();
+  entryWaiter = { count: 4, resolve };
+  await allIn;
+  const controller = new AbortController();
+  const queued = run(controller.signal);
+  const behind = run();
+  controller.abort();
+  expect((await queued).stopReason).toBe("aborted");
+  // Releasing one slot must admit the request behind the aborted one.
+  const { promise: nextIn, resolve: nextResolve } = Promise.withResolvers<void>();
+  entryWaiter = { count: 4, resolve: nextResolve };
+  gates.shift()!();
+  await nextIn;
+  for (const release of gates.splice(0)) release();
+  const results = await Promise.all([...admitted, behind]);
+  expect(results.every(result => result.stopReason === "stop")).toBe(true);
+  expect(sent).toBe(5);
 });
 
 test("an exhausted monthly quota and a wait beyond OMP's cap are not retried", async () => {
@@ -488,8 +568,10 @@ test("transient request throttling does not rotate to another OAuth account", as
       fetch: fetchImpl, providerRetryWait: async () => {},
     }).result();
     expect(result.stopReason).toBe("error");
+    expect(result.errorStatus).toBe(429);
+    expect(result.errorMessage).toContain("USER_REQUEST_RATE_EXCEEDED");
     expect(is(classifyMessage(result), Flag.UsageLimit)).toBe(false);
-    expect(sent).toEqual(["Bearer token-A", "Bearer token-A", "Bearer token-A"]);
+    expect(sent).toEqual(Array(5).fill("Bearer token-A"));
     expect(await fixture.token("throttle")).toBe("token-A");
   } finally {
     fixture.store.close();

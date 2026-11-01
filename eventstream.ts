@@ -1,5 +1,3 @@
-import type { JsonRecord } from "./types";
-
 export interface EventStreamMessage {
   headers: Record<string, string>;
   payload: Uint8Array;
@@ -7,7 +5,6 @@ export interface EventStreamMessage {
 
 const MIN_FRAME = 16;
 const MAX_FRAME = 16 * 1024 * 1024;
-const textEncoder = new TextEncoder();
 const textDecoder = new TextDecoder();
 
 function crc32(bytes: Uint8Array): number {
@@ -23,39 +20,6 @@ function concat(parts: Uint8Array[]): Uint8Array {
     offset += part.length;
   }
   return out;
-}
-
-function u16(value: number): Uint8Array {
-  const out = new Uint8Array(2);
-  new DataView(out.buffer).setUint16(0, value, false);
-  return out;
-}
-
-function u32(value: number): Uint8Array {
-  const out = new Uint8Array(4);
-  new DataView(out.buffer).setUint32(0, value >>> 0, false);
-  return out;
-}
-
-function encodeHeader(name: string, value: string): Uint8Array {
-  const n = textEncoder.encode(name);
-  const v = textEncoder.encode(value);
-  if (n.length > 255 || v.length > 65_535) throw new Error("eventstream header too large");
-  return concat([Uint8Array.of(n.length), n, Uint8Array.of(7), u16(v.length), v]);
-}
-
-export function encodeEventFrame(eventType: string, payload: JsonRecord, messageType = "event"): Uint8Array {
-  const headers = concat([
-    encodeHeader(":message-type", messageType),
-    encodeHeader(":event-type", eventType),
-    encodeHeader(":content-type", "application/json"),
-  ]);
-  const body = textEncoder.encode(JSON.stringify(payload));
-  const total = 12 + headers.length + body.length + 4;
-  const prelude = concat([u32(total), u32(headers.length)]);
-  const preludeWithCrc = concat([prelude, u32(crc32(prelude))]);
-  const withoutMessageCrc = concat([preludeWithCrc, headers, body]);
-  return concat([withoutMessageCrc, u32(crc32(withoutMessageCrc))]);
 }
 
 function parseHeaders(buf: Uint8Array): Record<string, string> {
@@ -114,21 +78,4 @@ export async function* decodeEventStream(source: ReadableStream<Uint8Array>): As
   } finally {
     reader.releaseLock();
   }
-}
-
-export function framesToChunkedResponse(frames: readonly Uint8Array[]): Response {
-  const bytes = concat([...frames]);
-  const sizes = [7, 13, 5, 29, 3, 47];
-  let offset = 0;
-  let index = 0;
-  const body = new ReadableStream<Uint8Array>({
-    pull(controller) {
-      if (offset >= bytes.length) return controller.close();
-      const size = sizes[index++ % sizes.length];
-      const end = Math.min(bytes.length, offset + size);
-      controller.enqueue(bytes.slice(offset, end));
-      offset = end;
-    },
-  });
-  return new Response(body, { status: 200, headers: { "content-type": "application/vnd.amazon.eventstream" } });
 }
