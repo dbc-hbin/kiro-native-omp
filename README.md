@@ -36,6 +36,7 @@ The round-robin cursor belongs to the running OMP auth storage and resets on res
 - Thinking-only completions are reported as retryable `EmptyResponse` errors so OMP's configured retry/fallback can recover instead of treating them as unclassified failures. Content-filter or guardrail stops that deliver no answer or tool call keep the server's normalized stop reason in the message but are also retryable `EmptyResponse` errors: Kiro trips them on benign turns, and resending the same context recovers.
 - Tool pairing matches OMP's built-in providers.
 - Kiro reports credits but no token usage, so output tokens are estimated locally with the model's OMP tokenizer to drive the tokens/s readout. Input and cache tokens stay 0, so OMP's cache-hit figure for Kiro is not meaningful.
+- `/usage` and `omp usage` show each account's monthly credits (used / plan limit, reset date, plan name) from CodeWhisperer's `GetUsageLimits`, the call Kiro CLI uses for its own usage report. When overage is enabled, overage credits against the overage cap appear as a second line.
 
 ## Development
 

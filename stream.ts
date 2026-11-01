@@ -115,7 +115,7 @@ class AssistantEventStream implements AsyncIterable<OmpAssistantEvent> {
   }
 }
 
-function record(value: unknown): JsonRecord | undefined {
+export function record(value: unknown): JsonRecord | undefined {
   return value !== null && typeof value === "object" && !Array.isArray(value) ? value as JsonRecord : undefined;
 }
 

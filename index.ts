@@ -2,6 +2,7 @@ import { fetchKiroModels, KIRO_SEED_MODELS, kiroModelDefinition } from "./catalo
 import { API_ID } from "./constants";
 import { kiroOAuthProvider } from "./oauth";
 import { streamKiro } from "./stream";
+import { kiroUsageProvider } from "./usage";
 import type { ModelLike } from "./types";
 import type { AuthStorage } from "@oh-my-pi/pi-ai/auth-storage";
 
@@ -73,6 +74,7 @@ export default function kiroNativeExtension(pi: ExtensionApi): void {
     oauth: kiroOAuthProvider(),
     fetchDynamicModels: fetchKiroModels,
     streamSimple: streamKiro,
+    usage: kiroUsageProvider,
     models: KIRO_SEED_MODELS.map(([id, name, contextWindow]) => kiroModelDefinition(id, name, contextWindow, 32_000)),
   });
 
