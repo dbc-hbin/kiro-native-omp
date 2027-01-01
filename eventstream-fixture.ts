@@ -1,6 +1,4 @@
-import type { JsonRecord } from "./types";
-
-// Test-only encoder for AWS event-stream frames, mirroring the decoder in eventstream.ts.
+// Test-only encoder for the AWS event-stream frames consumed by stock Kiro.
 const textEncoder = new TextEncoder();
 
 function concat(parts: Uint8Array[]): Uint8Array {
@@ -27,10 +25,10 @@ function encodeHeader(name: string, value: string): Uint8Array {
   return concat([Uint8Array.of(n.length), n, Uint8Array.of(7), length, v]);
 }
 
-export function encodeEventFrame(eventType: string, payload: JsonRecord, messageType = "event"): Uint8Array {
+export function encodeEventFrame(eventType: string, payload: Record<string, unknown>, messageType = "event"): Uint8Array {
   const headers = concat([
     encodeHeader(":message-type", messageType),
-    encodeHeader(":event-type", eventType),
+    encodeHeader(messageType === "exception" ? ":exception-type" : ":event-type", eventType),
     encodeHeader(":content-type", "application/json"),
   ]);
   const body = textEncoder.encode(JSON.stringify(payload));

@@ -1,42 +1,32 @@
-# Kiro Native for OMP
+# Kiro session and request policies for OMP
 
-OMP provider extension for Kiro's runtime streaming API (`GenerateAssistantResponse`, AWS eventstream), with AWS Builder ID device login. Self-contained: `index.ts` registers the provider, no other checkout needed.
+This extension adds session round robin and request throttling to OMP 19.9.1's built-in `kiro` provider. OMP handles login, model discovery, streaming, and usage reporting, including bonus and add-on credits.
 
-## Install
+## Install and use
+
+Run these commands from the repository root for a new installation:
 
 ```sh
 bun install
+mkdir -p ~/.omp/agent/extensions
 ln -s "$PWD" ~/.omp/agent/extensions/kiro-native
 ```
 
-Or run directly: `omp -e "$PWD/index.ts"`.
+To load the extension for one run instead, use `omp -e "$PWD/index.ts"`.
 
-## Sign in and use
+If you already use `kiro`, keep your existing logins. Otherwise, run `omp login kiro` once per account. Select a built-in model with `omp --model kiro/<model-id>`, replacing `<model-id>` with an available model ID. `kiro-native` is the extension directory name, not a provider alias.
 
-```sh
-omp login kiro-native
-omp models refresh kiro-native
-omp --model kiro-native/auto -p 'Reply with OK.'
-```
+## Session round robin
 
-Tokens live in OMP's OAuth store. An offline model roster ships in the provider; after login, `ListAvailableModels` is queried and cached for 24h. Effort is selectable (`low`..`max`) for models that accept it.
+On session start, switch, or branch, `index.ts` asks OMP for the next eligible Kiro account if the session has no binding. It reserves an account even when another provider is selected because OMP checks credentials before switching models. If you sign in later, the next Kiro input checks again.
 
-### Multiple OAuth accounts
+With three eligible accounts, new sessions receive A, B, C, then A. Subsequent turns keep the same account. The extension preserves resumed sessions' bindings, inherited branch bindings, and manual pins. OMP persists bindings, but the rotation cursor is local to the running auth store and resets on restart or account pool changes.
 
-Run `omp login kiro-native` again and sign in with another account to add it to OMP's existing OAuth pool. No separate token file is used.
+## Request limits
 
-When a session starts and Kiro accounts are available, the extension asks OMP for the next account in its round-robin sequence and binds the selected credential row to that session. This reservation also happens when another provider is selected: OMP's model cycling authenticates candidates before switching models. With accounts A, B and C, new sessions receive A, B, C, A; subsequent turns keep their assigned account. Existing bindings, resumed sessions, inherited branch bindings and manual account pins are preserved. If no accounts were available at startup, the next Kiro input binds an account unless OMP has already established an affinity.
-
-The round-robin cursor belongs to the running OMP auth storage and resets on restart or pool changes; it is not a machine-wide counter across separate OMP processes. Session bindings are persisted by OMP. Token refresh, account policies, unavailable-account fallback and explicit API-key overrides remain under OMP's control.
-
-## Notes
-
-- Builder ID sends the CLI-shaped request; enterprise credentials with a profile ARN send the IDE-shaped request.
-- Kiro's 429 request-rate throttle is retried on the same account up to 5 sends with jittered exponential backoff (or the server's `Retry-After`). Each account allows at most 4 in-flight requests from this process; further requests queue locally until a slot frees. Monthly quota exhaustion (`MONTHLY_REQUEST_COUNT`) is classified as an OMP usage limit: with OAuth account resolution, OMP temporarily blocks that account, retries the request on an available sibling, and keeps the session bound to the replacement. If every account is exhausted, the request ends with the quota error; credentials are not deleted. A fixed API key has no account pool to rotate through.
-- Thinking-only completions are reported as retryable `EmptyResponse` errors so OMP's configured retry/fallback can recover instead of treating them as unclassified failures. Content-filter or guardrail stops that deliver no answer or tool call keep the server's normalized stop reason in the message but are also retryable `EmptyResponse` errors: Kiro trips them on benign turns, and resending the same context recovers.
-- Tool pairing matches OMP's built-in providers.
-- Kiro reports credits but no token usage, so output tokens are estimated locally with the model's OMP tokenizer to drive the tokens/s readout. Input and cache tokens stay 0, so OMP's cache-hit figure for Kiro is not meaningful.
-- `/usage` and `omp usage` show each account's monthly credits (used / plan limit, reset date, plan name) from CodeWhisperer's `GetUsageLimits`, the call Kiro CLI uses for its own usage report. When overage is enabled, overage credits against the overage cap appear as a second line.
+- Each account allows up to 4 in-flight requests per process. Additional requests wait for a slot.
+- For a transient HTTP 429, the extension retries on the same account, with at most 5 sends including the first. It honors `Retry-After` or uses exponential backoff with jitter.
+- A server-reported monthly limit (`MONTHLY_REQUEST_COUNT`) in an HTTP response or event stream goes to OMP as a usage limit. OMP can retry with another eligible OAuth account and bind the session to it. A fixed API key has no account pool to rotate through.
 
 ## Development
 
