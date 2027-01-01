@@ -3,15 +3,14 @@ import { EventStreamFrameError, Flag } from "@oh-my-pi/pi-ai/error";
 import type { ProviderHooks } from "@oh-my-pi/pi-ai/provider-hooks";
 import { decodeEventStream } from "@oh-my-pi/pi-ai/providers/aws-eventstream";
 import { streamKiro } from "@oh-my-pi/pi-ai/providers/kiro/stream";
-import { notifyProviderRetry, waitForRetry } from "@oh-my-pi/pi-ai/utils/retry-wait";
+import { notifyProviderRetry } from "@oh-my-pi/pi-ai/utils/retry-wait";
 import { readBoundedBody } from "@oh-my-pi/pi-utils/bounded-json";
+import { acquire, beginCooldown } from "./gate";
 
 const MAX_SENDS = 5;
-const MAX_CONCURRENT = 4;
 const MAX_ERROR_BYTES = 64 * 1024;
 const MONTHLY = "MONTHLY_REQUEST_COUNT";
 const THROTTLE = "USER_REQUEST_RATE_EXCEEDED";
-const gates = new Map<number | string, { active: number; readonly waiting: Set<() => void> }>();
 
 // OMP's general retry hint parser discards zero and past dates. Both allow immediate replay.
 function retryAfterMs(value: string | null): number | undefined {
@@ -20,37 +19,6 @@ function retryAfterMs(value: string | null): number | undefined {
   if (Number.isFinite(seconds)) return seconds >= 0 ? seconds * 1_000 : undefined;
   const at = Date.parse(value);
   return Number.isNaN(at) ? undefined : Math.max(0, at - Date.now());
-}
-
-async function acquire(account: number | string, signal?: AbortSignal): Promise<() => void> {
-  signal?.throwIfAborted();
-  const gate = gates.get(account) ?? { active: 0, waiting: new Set<() => void>() };
-  gates.set(account, gate);
-  if (gate.active < MAX_CONCURRENT) {
-    gate.active++;
-  } else {
-    const { promise, resolve, reject } = Promise.withResolvers<void>();
-    const abort = () => {
-      if (gate.waiting.delete(resolve)) reject(signal?.reason);
-    };
-    gate.waiting.add(resolve);
-    signal?.addEventListener("abort", abort, { once: true });
-    try {
-      await promise;
-    } finally {
-      signal?.removeEventListener("abort", abort);
-    }
-  }
-  // Hand the occupied slot directly to the oldest waiter.
-  return () => {
-    const next = gate.waiting.values().next().value;
-    if (next) {
-      gate.waiting.delete(next);
-      next();
-    } else if (--gate.active === 0) {
-      gates.delete(account);
-    }
-  };
 }
 
 function reasonOf(bytes: Uint8Array): string | undefined {
@@ -99,7 +67,8 @@ export const streamWithThrottle: NonNullable<ProviderHooks["stream"]> = (model, 
       const account = options.credentialId ?? new Headers(init?.headers).get("authorization") ?? "";
       const cap = options.maxRetryDelayMs ?? 60_000;
       for (let attempt = 1; ; attempt++) {
-        release = await acquire(account, signal);
+        const admission = await acquire(account, signal);
+        release = admission.release;
         signal?.throwIfAborted();
         reason = undefined;
         const headers = new Headers(init?.headers);
@@ -107,6 +76,9 @@ export const streamWithThrottle: NonNullable<ProviderHooks["stream"]> = (model, 
         headers.set("x-amzn-kiro-attempt", `${attempt};max=${MAX_SENDS}`);
         const response = await client(url, { ...init, headers });
         if (response.ok && response.body) {
+          // A successful probe ends the account-wide transient cooldown. The
+          // slot stays held until the response stream is consumed.
+          admission.succeed();
           const body = response.body.pipeThrough(new TransformStream<Uint8Array, Uint8Array>({
             transform(chunk, controller) {
               if (!started && size < MAX_ERROR_BYTES) {
@@ -122,18 +94,22 @@ export const streamWithThrottle: NonNullable<ProviderHooks["stream"]> = (model, 
         }
         if (response.status !== 429) return response;
         const body = await readBoundedBody(response, MAX_ERROR_BYTES, { signal });
-        release();
-        release = undefined;
         const bytes = body?.bytes ?? new Uint8Array();
         reason = reasonOf(bytes);
         const delayMs = retryAfterMs(response.headers.get("retry-after"))
           ?? Math.round(2_000 * 2 ** (attempt - 1) * (0.5 + Math.random() / 2));
         if (attempt === MAX_SENDS || reason === MONTHLY || reason === "INSUFFICIENT_MODEL_CAPACITY" ||
             /quota/i.test(new TextDecoder().decode(bytes)) || (cap > 0 && delayMs > cap)) {
+          release();
+          release = undefined;
           return new Response(bytes.slice(), response);
         }
+        // Start the account-wide wait before releasing this slot. All queued
+        // and new requests for this account then wait for one recovery probe.
+        beginCooldown(account, delayMs, options.providerRetryWait);
+        release();
+        release = undefined;
         notifyProviderRetry(options, model, { attempt, maxAttempts: MAX_SENDS, delayMs, reason: "Kiro HTTP 429" });
-        await waitForRetry(options.providerRetryWait, delayMs, signal);
       }
     },
   });
