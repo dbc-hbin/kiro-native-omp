@@ -166,10 +166,11 @@ test("exhausting every OAuth account stops after trying each without disabling c
   }
 });
 
-test("transient throttling keeps the OAuth account and its backoff across turns until recovery", async () => {
-  const fixture = await accountFixture(["A", "B"]);
+test("transient throttling keeps a lone OAuth account and its backoff across turns until recovery", async () => {
+  const fixture = await accountFixture(["A"]);
   try {
-    await fixture.emit("session_start", "throttle");
+    const sessionId = "throttle";
+    await fixture.emit("session_start", sessionId);
     const sent: Array<string | null> = [];
     const deadlines: number[] = [];
     let lastReject = 0;
@@ -181,7 +182,8 @@ test("transient throttling keeps the OAuth account and its backoff across turns 
     }, { preconnect: globalThis.fetch.preconnect });
     clock.providerRetryWait = async ms => { deadlines.push(Date.now() + ms - lastReject); };
     const run = () => streamSimple(model, { messages: [{ role: "user", content: "hi", timestamp: 1 }] }, {
-      apiKey: fixture.auth.keys.resolver(model.provider, { sessionId: "throttle", modelId: model.id }),
+      sessionId,
+      apiKey: fixture.auth.keys.resolver(model.provider, { sessionId, modelId: model.id }),
       fetch: fetchImpl,
     }).result();
     const result = await run();
@@ -190,7 +192,7 @@ test("transient throttling keeps the OAuth account and its backoff across turns 
     expect(result.errorMessage).toContain("USER_REQUEST_RATE_EXCEEDED");
     expect(is(classifyMessage(result), Flag.UsageLimit)).toBe(false);
     expect(sent).toEqual(Array(5).fill("Bearer token-A"));
-    expect(await fixture.token("throttle")).toBe("token-A");
+    expect(await fixture.token(sessionId)).toBe("token-A");
     const recovered = await run();
     expect(recovered.stopReason).toBe("stop");
     expect(sent.slice(5)).toEqual(["Bearer token-A", "Bearer token-A"]);

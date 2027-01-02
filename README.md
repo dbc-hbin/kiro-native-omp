@@ -25,7 +25,8 @@ With three eligible accounts, new sessions receive A, B, C, then A. Subsequent t
 ## Request limits
 
 - Each account allows up to 2 in-flight requests, spaced at least 250 ms apart. The queue is local to each OMP process or worker.
-- For a transient HTTP 429, the extension retries on the same account, with at most 5 sends including the first. Requests on that account share a cooldown based on `Retry-After` or exponential backoff with jitter. The cooldown also applies after the last attempt and after a throttled stream. The extension never replays a partial answer.
+- If Kiro rate-limits an automatically selected OAuth account before output, OMP tries another eligible Kiro account on the same model first. This also applies to an unbilled stream that starts with a throttling exception. The session keeps the replacement account. A manual pin, a fixed key, or a model capacity error does not trigger this switch.
+- Without an available alternative, transient HTTP 429s use up to 5 sends on the same account, including the first. Requests share a cooldown based on `Retry-After` or exponential backoff with jitter. The cooldown also applies after the last attempt and after a throttled stream. The extension never replays a partial answer.
 - After the cooldown, one request probes the account. The queue resumes only when its stream finishes successfully, initially spacing requests 1 second apart and halving that interval after each success down to 250 ms.
 - A server-reported monthly limit (`MONTHLY_REQUEST_COUNT`) in an HTTP response or event stream goes to OMP as a usage limit. OMP can retry with another eligible OAuth account and bind the session to it. A fixed API key has no account pool to rotate through.
 
