@@ -1,6 +1,7 @@
 import { BroadcastChannel, isMainThread } from "node:worker_threads";
 import type { AuthStorage } from "@oh-my-pi/pi-ai/auth-storage";
 import type { ProviderHooks } from "@oh-my-pi/pi-ai/provider-hooks";
+import { diagnostics, type KiroLogger } from "./diagnostics";
 import { isCoolingDown } from "./gate";
 import { createKiroStream } from "./request";
 
@@ -15,6 +16,7 @@ interface SessionContext {
 }
 
 interface ExtensionApi {
+  readonly logger: KiroLogger;
   setLabel(label: string): void;
   registerProvider(id: string, config: Required<Pick<ProviderHooks, "stream">>): void;
   on(event: "session_start" | "session_switch" | "session_branch" | "session_shutdown" | "input",
@@ -200,6 +202,6 @@ export default function kiroPolicies(pi: ExtensionApi): void {
     const query: FailoverQuery = { kind: "failover", sessionId, modelId, credentialId };
     if (!isMainThread && !auth.sessions.sticky) return requestOwner(query);
     return !alternatives(auth, query).next().done;
-  });
+  }, diagnostics(pi.logger));
   pi.registerProvider(PROVIDER_ID, { stream });
 }

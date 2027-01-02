@@ -42,13 +42,16 @@ type LifecycleEvent = Parameters<Api["on"]>[0];
 
 export function useKiro() {
   const handlers = new Map<LifecycleEvent, Parameters<Api["on"]>[1]>();
+  const logs: Array<{ message: string; fields: Record<string, unknown> }> = [];
   const clock: Pick<StreamOptions, "providerRetryWait"> = {};
   let previousHooks: ProviderHooks | undefined;
 
   beforeEach(() => {
+    logs.length = 0;
     previousHooks = getProviderHooks(model.provider);
     kiroExtension({
       setLabel() {},
+      logger: { debug(message, fields) { logs.push({ message, fields }); } },
       on(event, handler) { handlers.set(event, handler); },
       registerProvider(id, { stream }) {
         // 19.9.1 drops providerRetryWait when mapping simple options. Inject the test clock after mapping.
@@ -85,5 +88,5 @@ export function useKiro() {
     const token = async (session: string, storage = auth) => decodeKiroCredential(await key(session, storage)).token;
     return { store, auth, emit, key, token };
   }
-  return { accountFixture, clock };
+  return { accountFixture, clock, logs };
 }
