@@ -166,26 +166,39 @@ test("exhausting every OAuth account stops after trying each without disabling c
   }
 });
 
-test("transient request throttling does not rotate to another OAuth account", async () => {
+test("transient throttling keeps the OAuth account and its backoff across turns until recovery", async () => {
   const fixture = await accountFixture(["A", "B"]);
   try {
     await fixture.emit("session_start", "throttle");
     const sent: Array<string | null> = [];
+    const deadlines: number[] = [];
+    let lastReject = 0;
     const fetchImpl = Object.assign(async (_url: RequestInfo | URL, init?: RequestInit) => {
       sent.push(new Headers(init?.headers).get("authorization"));
+      if (sent.length === 7) return framesToChunkedResponse([encodeEventFrame("assistantResponseEvent", { content: "OK" })]);
+      lastReject = Date.now();
       return throttled();
     }, { preconnect: globalThis.fetch.preconnect });
-    clock.providerRetryWait = async () => {};
-    const result = await streamSimple(model, { messages: [{ role: "user", content: "hi", timestamp: 1 }] }, {
+    clock.providerRetryWait = async ms => { deadlines.push(Date.now() + ms - lastReject); };
+    const run = () => streamSimple(model, { messages: [{ role: "user", content: "hi", timestamp: 1 }] }, {
       apiKey: fixture.auth.keys.resolver(model.provider, { sessionId: "throttle", modelId: model.id }),
       fetch: fetchImpl,
     }).result();
+    const result = await run();
     expect(result.stopReason).toBe("error");
     expect(result.errorStatus).toBe(429);
     expect(result.errorMessage).toContain("USER_REQUEST_RATE_EXCEEDED");
     expect(is(classifyMessage(result), Flag.UsageLimit)).toBe(false);
     expect(sent).toEqual(Array(5).fill("Bearer token-A"));
     expect(await fixture.token("throttle")).toBe("token-A");
+    const recovered = await run();
+    expect(recovered.stopReason).toBe("stop");
+    expect(sent.slice(5)).toEqual(["Bearer token-A", "Bearer token-A"]);
+    // Both the terminal rejection and the next failed probe are at the
+    // 32-second backoff ceiling with 50–100% jitter, not the first 1–2s step.
+    expect(deadlines).toHaveLength(6);
+    expect(deadlines[4]).toBeGreaterThanOrEqual(16_000);
+    expect(deadlines[5]).toBeGreaterThanOrEqual(16_000);
   } finally {
     fixture.store.close();
   }
